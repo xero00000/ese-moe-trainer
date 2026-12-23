@@ -12,8 +12,10 @@ from typing import Any, Sequence
 import torch
 import torch.nn as nn
 
+from .fast_kernels import ensure_gguf_triton_kernels
 from .layer_major import LayerMajorEngine, StepMetrics
 from .loss import (
+    _can_vocab_tile,
     chunked_reinforce_k_loss,
     chunked_sequence_logprob,
     chunked_sft_cross_entropy,
@@ -32,6 +34,7 @@ class TrainConfig:
     max_steps: int = -1
     epochs: int = 1
     chunk_size: int = 512
+    vocab_chunk_size: int = 16384
     use_8bit_adam: bool = True
     kl_beta: float = 0.02
     dpo_beta: float = 0.10
@@ -41,6 +44,73 @@ class TrainConfig:
     save_every: int = 50
 
 
+class FP32StateAdamW(torch.optim.Optimizer):
+    """Decoupled AdamW maintaining FP32 master weights and FP32 moments for BF16/FP16 LoRA params.
+
+    Keeps forward/backward parameters in native compute dtype (`bf16`/`fp16` Tensor Cores, zero
+    FP32 activation cast storms) while guaranteeing FP32 optimizer precision and preventing FP16
+    second-moment underflow or small-LR rounding stalls.
+    """
+
+    def __init__(
+        self,
+        params: Sequence[nn.Parameter],
+        lr: float = 1e-4,
+        betas: tuple[float, float] = (0.9, 0.999),
+        eps: float = 1e-8,
+        weight_decay: float = 0.01,
+    ) -> None:
+        defaults = dict(lr=lr, betas=betas, eps=eps, weight_decay=weight_decay)
+        super().__init__(params, defaults)
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+
+        for group in self.param_groups:
+            lr = float(group["lr"])
+            beta1, beta2 = group["betas"]
+            eps = float(group["eps"])
+            wd = float(group["weight_decay"])
+
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                grad = p.grad.detach().float()
+                state = self.state[p]
+                if len(state) == 0:
+                    state["step"] = 0
+                    state["exp_avg"] = torch.zeros_like(grad, dtype=torch.float32)
+                    state["exp_avg_sq"] = torch.zeros_like(grad, dtype=torch.float32)
+                    if p.dtype != torch.float32:
+                        state["master_param"] = p.detach().float().clone()
+
+                state["step"] += 1
+                step = state["step"]
+                exp_avg = state["exp_avg"]
+                exp_avg_sq = state["exp_avg_sq"]
+                master = state.get("master_param", p.data)
+
+                if wd != 0.0:
+                    master.mul_(1.0 - lr * wd)
+
+                exp_avg.mul_(beta1).add_(grad, alpha=1.0 - beta1)
+                exp_avg_sq.mul_(beta2).addcmul_(grad, grad, value=1.0 - beta2)
+
+                bias_correction1 = 1.0 - beta1 ** step
+                bias_correction2 = 1.0 - beta2 ** step
+                step_size = lr / bias_correction1
+                denom = (exp_avg_sq.sqrt() / math.sqrt(bias_correction2)).add_(eps)
+                master.addcdiv_(exp_avg, denom, value=-step_size)
+
+                if p.dtype != torch.float32:
+                    p.data.copy_(master.to(p.dtype))
+        return loss
+
+
 def build_optimizer(
     params: Sequence[nn.Parameter],
     lr: float,
@@ -48,12 +118,14 @@ def build_optimizer(
     use_8bit: bool = True,
 ) -> torch.optim.Optimizer:
     plist = [p for p in params if p.requires_grad]
-    if use_8bit:
+    if use_8bit and plist and all(p.is_cuda for p in plist):
         try:
             import bitsandbytes as bnb
             return bnb.optim.AdamW8bit(plist, lr=lr, weight_decay=weight_decay)
         except Exception:
             pass
+    if any(p.dtype in (torch.float16, torch.bfloat16) for p in plist):
+        return FP32StateAdamW(plist, lr=lr, weight_decay=weight_decay)
     return torch.optim.AdamW(plist, lr=lr, weight_decay=weight_decay)
 
 
@@ -72,6 +144,7 @@ class ESETrainer:
     """Unified SFT and Async REINFORCE-K trainer over `LayerMajorEngine`."""
 
     def __init__(self, engine: LayerMajorEngine, cfg: TrainConfig) -> None:
+        ensure_gguf_triton_kernels()
         self.engine = engine
         self.cfg = cfg
         self.out_dir = Path(cfg.output_dir)
@@ -121,7 +194,11 @@ class ESETrainer:
 
         def _sft_loss(h: torch.Tensor, head: nn.Module, mb: dict[str, Any]):
             loss, ntok = chunked_sft_cross_entropy(
-                h, head, mb["labels"], chunk_size=self.cfg.chunk_size
+                h,
+                head,
+                mb["labels"],
+                chunk_size=self.cfg.chunk_size,
+                vocab_chunk_size=self.cfg.vocab_chunk_size,
             )
             return loss, ntok, {}
 
@@ -178,6 +255,7 @@ class ESETrainer:
                 clip_eps=self.cfg.clip_eps,
                 sft_anchor_weight=self.cfg.sft_anchor_weight,
                 chunk_size=self.cfg.chunk_size,
+                vocab_chunk_size=self.cfg.vocab_chunk_size,
             )
             return loss, st.n_tokens, {
                 "pg_loss": st.pg_loss,
@@ -244,7 +322,9 @@ class ESETrainer:
             for i in range(0, len(ref_mbs), ref_batch_size):
                 ref_vals.extend(
                     self.engine.compute_sequence_logprobs(
-                        ref_mbs[i : i + ref_batch_size], chunk_size=self.cfg.chunk_size
+                        ref_mbs[i : i + ref_batch_size],
+                        chunk_size=self.cfg.chunk_size,
+                        vocab_chunk_size=self.cfg.vocab_chunk_size,
                     )
                 )
             for idx, p in enumerate(pair_list):
@@ -282,47 +362,105 @@ class ESETrainer:
             loss_tot = dpo_tot = sft_tot = margin_tot = acc_tot = 0.0
             tok_tot = 0
 
+            can_single_pass = _can_vocab_tile(lm_head)[0]
             for k in range(n_pairs):
                 hw_src, hl_src = h_list[2 * k], h_list[2 * k + 1]
                 mb_w, mb_l = mbs[2 * k], mbs[2 * k + 1]
 
-                # Pass A (no_grad): compute exact scalar policy logprobs for chosen & rejected
-                with torch.no_grad(), torch.amp.autocast("cuda", dtype=head_dt):
-                    nw0 = apply_final_norm(hw_src.to(device=head_dev, dtype=head_dt))
-                    pol_w_val, n_w = chunked_sequence_logprob(
-                        nw0, lm_head, mb_w["labels"], chunk_size=self.cfg.chunk_size
-                    )
-                    del nw0
-                    nl0 = apply_final_norm(hl_src.to(device=head_dev, dtype=head_dt))
-                    pol_l_val, n_l = chunked_sequence_logprob(
-                        nl0, lm_head, mb_l["labels"], chunk_size=self.cfg.chunk_size
-                    )
-                    del nl0
-
-                w_chosen, w_rejected, st = compute_rpo_dpo_pair_weights(
-                    float(pol_w_val.item()),
-                    float(pol_l_val.item()),
-                    float(mb_w["ref_logp"]),
-                    float(mb_l["ref_logp"]),
-                    n_w,
-                    n_l,
-                    beta=self.cfg.dpo_beta,
-                    sft_anchor_weight=self.cfg.sft_anchor_weight,
-                )
-
-                # Pass B: exact chain-rule chunked backward one microbatch at a time (O(1) VRAM!)
-                for h_src, mb_cur, scalar_w in ((hw_src, mb_w, w_chosen), (hl_src, mb_l, w_rejected)):
-                    hm = h_src.to(device=head_dev, dtype=head_dt).detach().requires_grad_(True)
+                if can_single_pass:
+                    # Single-decode vocab-tiled path: compute both log-probs + cached d(logp)/dH
+                    # in 1 vocab pass per sequence (no redundant no-grad Pass A decode!).
+                    hm_w = hw_src.to(device=head_dev, dtype=head_dt).detach().requires_grad_(True)
                     with torch.amp.autocast("cuda", dtype=head_dt):
-                        normed = apply_final_norm(hm)
-                        logp_cur, _ = chunked_sequence_logprob(
-                            normed, lm_head, mb_cur["labels"], chunk_size=self.cfg.chunk_size
+                        nw = apply_final_norm(hm_w)
+                        logp_w, n_w = chunked_sequence_logprob(
+                            nw,
+                            lm_head,
+                            mb_w["labels"],
+                            chunk_size=self.cfg.chunk_size,
+                            vocab_chunk_size=self.cfg.vocab_chunk_size,
                         )
-                    obj = logp_cur * (scalar_w / float(n_pairs))
-                    obj.backward()
-                    assert hm.grad is not None, "RPO-DPO head backward produced None gradient."
-                    grad_h.append(hm.grad.detach())
-                    del hm, normed, logp_cur, obj
+                    hm_l = hl_src.to(device=head_dev, dtype=head_dt).detach().requires_grad_(True)
+                    with torch.amp.autocast("cuda", dtype=head_dt):
+                        nl = apply_final_norm(hm_l)
+                        logp_l, n_l = chunked_sequence_logprob(
+                            nl,
+                            lm_head,
+                            mb_l["labels"],
+                            chunk_size=self.cfg.chunk_size,
+                            vocab_chunk_size=self.cfg.vocab_chunk_size,
+                        )
+
+                    w_chosen, w_rejected, st = compute_rpo_dpo_pair_weights(
+                        float(logp_w.detach().item()),
+                        float(logp_l.detach().item()),
+                        float(mb_w["ref_logp"]),
+                        float(mb_l["ref_logp"]),
+                        n_w,
+                        n_l,
+                        beta=self.cfg.dpo_beta,
+                        sft_anchor_weight=self.cfg.sft_anchor_weight,
+                    )
+
+                    (logp_w * (w_chosen / float(n_pairs))).backward()
+                    assert hm_w.grad is not None, "RPO-DPO chosen head backward produced None gradient."
+                    grad_h.append(hm_w.grad.detach())
+                    del hm_w, nw, logp_w
+
+                    (logp_l * (w_rejected / float(n_pairs))).backward()
+                    assert hm_l.grad is not None, "RPO-DPO rejected head backward produced None gradient."
+                    grad_h.append(hm_l.grad.detach())
+                    del hm_l, nl, logp_l
+                else:
+                    # Pass A (no_grad): compute exact scalar policy logprobs for chosen & rejected
+                    with torch.no_grad(), torch.amp.autocast("cuda", dtype=head_dt):
+                        nw0 = apply_final_norm(hw_src.to(device=head_dev, dtype=head_dt))
+                        pol_w_val, n_w = chunked_sequence_logprob(
+                            nw0,
+                            lm_head,
+                            mb_w["labels"],
+                            chunk_size=self.cfg.chunk_size,
+                            vocab_chunk_size=self.cfg.vocab_chunk_size,
+                        )
+                        del nw0
+                        nl0 = apply_final_norm(hl_src.to(device=head_dev, dtype=head_dt))
+                        pol_l_val, n_l = chunked_sequence_logprob(
+                            nl0,
+                            lm_head,
+                            mb_l["labels"],
+                            chunk_size=self.cfg.chunk_size,
+                            vocab_chunk_size=self.cfg.vocab_chunk_size,
+                        )
+                        del nl0
+
+                    w_chosen, w_rejected, st = compute_rpo_dpo_pair_weights(
+                        float(pol_w_val.item()),
+                        float(pol_l_val.item()),
+                        float(mb_w["ref_logp"]),
+                        float(mb_l["ref_logp"]),
+                        n_w,
+                        n_l,
+                        beta=self.cfg.dpo_beta,
+                        sft_anchor_weight=self.cfg.sft_anchor_weight,
+                    )
+
+                    # Pass B: exact chain-rule chunked backward one microbatch at a time (O(1) VRAM!)
+                    for h_src, mb_cur, scalar_w in ((hw_src, mb_w, w_chosen), (hl_src, mb_l, w_rejected)):
+                        hm = h_src.to(device=head_dev, dtype=head_dt).detach().requires_grad_(True)
+                        with torch.amp.autocast("cuda", dtype=head_dt):
+                            normed = apply_final_norm(hm)
+                            logp_cur, _ = chunked_sequence_logprob(
+                                normed,
+                                lm_head,
+                                mb_cur["labels"],
+                                chunk_size=self.cfg.chunk_size,
+                                vocab_chunk_size=self.cfg.vocab_chunk_size,
+                            )
+                        obj = logp_cur * (scalar_w / float(n_pairs))
+                        obj.backward()
+                        assert hm.grad is not None, "RPO-DPO head backward produced None gradient."
+                        grad_h.append(hm.grad.detach())
+                        del hm, normed, logp_cur, obj
 
                 loss_tot += st.loss
                 dpo_tot += st.dpo_loss

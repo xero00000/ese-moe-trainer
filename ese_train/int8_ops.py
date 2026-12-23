@@ -11,10 +11,99 @@ Single-copy frozen INT8 weight identity W ~ s_w[:, None] * W_q (1 byte/param, 2x
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import weakref
+
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 import triton
 import triton.language as tl
+
+
+# Bounded per-device column-major transpose cache + reusable scratch buffer for Turing (`sm_75`).
+# PyTorch's cuBLASLt `torch._int_mm(a, b)` requires `b` in column-major layout (`b.stride(0) == 1`
+# and `b.stride(1) == b.size(0)`). Forward passes `w_q.t()` which is already column-major (0 copies).
+# Backward passes row-major `w_q` across all `M` Layer-Major microbatches consecutively: caching the
+# layer's transposed `w_q` in a bounded 48 MiB LRU achieves 100% cache hit on microbatches 1..M-1
+# (zero per-call allocation & `(M-1)/M` fewer transposes!), while oversized tensors reuse a single
+# per-device scratch buffer without allocator thrashing.
+_SM75_CACHE_MAX_BYTES = 48 * 1024 * 1024
+_SM75_COL_CACHE: dict[tuple[str, int | None], OrderedDict[int, tuple[weakref.ref[torch.Tensor], int, tuple[int, int], int, torch.Tensor]]] = {}
+_SM75_CACHE_BYTES: dict[tuple[str, int | None], int] = {}
+_SM75_SCRATCH: dict[tuple[str, int | None], torch.Tensor] = {}
+
+
+def clear_sm75_transpose_cache(device: torch.device | None = None) -> None:
+    """Release cached Turing column-major INT8 transpose buffers."""
+    if device is None:
+        _SM75_COL_CACHE.clear()
+        _SM75_CACHE_BYTES.clear()
+        _SM75_SCRATCH.clear()
+        return
+    key = (device.type, device.index)
+    _SM75_COL_CACHE.pop(key, None)
+    _SM75_CACHE_BYTES.pop(key, None)
+    _SM75_SCRATCH.pop(key, None)
+
+
+def _get_col_major_int8(b_i8: torch.Tensor, *, max_cache_bytes: int = _SM75_CACHE_MAX_BYTES) -> torch.Tensor:
+    """Return a column-major view `(K, N)` with `stride == (1, K)` for `torch._int_mm`.
+
+    Zero-copy when `b_i8` is already column-major (e.g. `w_q.t()` in forward). For row-major
+    tensors (e.g. `w_q` in backward on `sm_75`), reuses a weakref-verified bounded LRU entry
+    across consecutive Layer-Major microbatches or a single per-device scratch workspace.
+    """
+    K, N = b_i8.shape
+    if b_i8.stride(0) == 1 and b_i8.stride(1) == K:
+        return b_i8
+
+    dev_key = (b_i8.device.type, b_i8.device.index)
+    nbytes = K * N
+    ptr = b_i8.data_ptr()
+    ver = b_i8._version
+    tid = id(b_i8)
+
+    if max_cache_bytes > 0 and nbytes <= max_cache_bytes:
+        lru = _SM75_COL_CACHE.get(dev_key)
+        if lru is None:
+            lru = OrderedDict()
+            _SM75_COL_CACHE[dev_key] = lru
+            _SM75_CACHE_BYTES[dev_key] = 0
+
+        hit = lru.get(tid)
+        if hit is not None:
+            ref, c_ptr, c_shape, c_ver, c_col = hit
+            if ref() is b_i8 and c_ptr == ptr and c_shape == (K, N) and c_ver == ver:
+                lru.move_to_end(tid)
+                return c_col
+            # Stale entry (tensor mutated or id reused) -> evict before replacing
+            lru.pop(tid)
+            _SM75_CACHE_BYTES[dev_key] -= c_col.numel()
+
+        # Evict oldest entries until we fit within `max_cache_bytes`
+        used = _SM75_CACHE_BYTES[dev_key]
+        while lru and (used + nbytes > max_cache_bytes):
+            _, (_, _, _, _, old_col) = lru.popitem(last=False)
+            used -= old_col.numel()
+        _SM75_CACHE_BYTES[dev_key] = used
+
+        # Store contiguous `(N, K)` row-major and return its `(K, N)` column-major `.t()` view
+        buf_nk = torch.empty((N, K), device=b_i8.device, dtype=torch.int8)
+        buf_nk.copy_(b_i8.t())
+        col_view = buf_nk.t()
+        lru[tid] = (weakref.ref(b_i8), ptr, (K, N), ver, col_view)
+        _SM75_CACHE_BYTES[dev_key] = used + nbytes
+        return col_view
+
+    # Oversized tensor: reuse a single flat per-device scratch buffer (zero allocator churn)
+    scratch = _SM75_SCRATCH.get(dev_key)
+    if scratch is None or scratch.numel() < nbytes:
+        scratch = torch.empty((nbytes,), device=b_i8.device, dtype=torch.int8)
+        _SM75_SCRATCH[dev_key] = scratch
+    dst_nk = scratch[:nbytes].view(N, K)
+    dst_nk.copy_(b_i8.t())
+    return dst_nk.t()
 
 
 @triton.jit
@@ -252,12 +341,12 @@ def _cublas_int8_gemm_dequant(
 ) -> torch.Tensor:
     """cuBLASLt IMMA (`torch._int_mm`) + fused Triton epilogue — runs at 2.18x FP16 on Turing (`sm_75`)!"""
     M = a_i8.shape[0]
-    b_col = b_i8 if b_i8.stride(0) == 1 else b_i8.t().contiguous().t()
+    b_col = _get_col_major_int8(b_i8)
     if M > 16 and (M % 8 == 0):
         y_i32 = torch._int_mm(a_i8, b_col)
     else:
         pad_m = max(24, ((M + 7) // 8) * 8) - M
-        y_i32 = torch._int_mm(torch.nn.functional.pad(a_i8, (0, 0, 0, pad_m)), b_col)[:M]
+        y_i32 = torch._int_mm(F.pad(a_i8, (0, 0, 0, pad_m)), b_col)[:M]
     return _dequant_i32_triton(y_i32, s_x, s_w, bias, out_dtype)
 
 
@@ -320,9 +409,17 @@ class _INT8FrozenLinearFn(torch.autograd.Function):
     ) -> torch.Tensor:
         orig_shape = x.shape
         x_2d = x.reshape(-1, orig_shape[-1])
-        x_q, s_x = quantize_rowwise_int8_triton(x_2d, None)
-        # Zero-copy fused INT8 GEMM + register epilogue -> bf16/fp16 directly!
-        y = int8_gemm_dequant_triton(x_q, w_q.t(), s_x, s_w, bias, x.dtype)
+        if x_2d.is_cuda:
+            x_q, s_x = quantize_rowwise_int8_triton(x_2d, None)
+            # Zero-copy fused INT8 GEMM + register epilogue -> bf16/fp16 directly!
+            y = int8_gemm_dequant_triton(x_q, w_q.t(), s_x, s_w, bias, x.dtype)
+        else:
+            x_q, s_x = quantize_rowwise_int8(x_2d)
+            y_f = F.linear(x_q.to(torch.float32), w_q.to(torch.float32))
+            y_f = y_f * (s_x.unsqueeze(1) * s_w.unsqueeze(0))
+            if bias is not None:
+                y_f = y_f + bias.to(torch.float32).unsqueeze(0)
+            y = y_f.to(x.dtype)
         ctx.save_for_backward(w_q, s_w)
         ctx.in_dtype = x.dtype
         return y.reshape(*orig_shape[:-1], w_q.shape[0])
@@ -332,39 +429,138 @@ class _INT8FrozenLinearFn(torch.autograd.Function):
         w_q, s_w = ctx.saved_tensors
         orig_shape = grad_output.shape
         dy_2d = grad_output.reshape(-1, orig_shape[-1])
-        # Single-kernel fused (dY * s_w) -> INT8, then zero-copy fused INT8 GEMM directly against row-major W_q!
-        dy_q, s_dy = quantize_rowwise_int8_triton(dy_2d, s_w)
-        dx = int8_gemm_dequant_triton(dy_q, w_q, s_dy, None, None, ctx.in_dtype)
+        if dy_2d.is_cuda:
+            # Single-kernel fused (dY * s_w) -> INT8, then zero-copy fused INT8 GEMM directly against row-major W_q!
+            dy_q, s_dy = quantize_rowwise_int8_triton(dy_2d, s_w)
+            dx = int8_gemm_dequant_triton(dy_q, w_q, s_dy, None, None, ctx.in_dtype)
+        else:
+            dy_scaled = dy_2d.to(torch.float32) * s_w.unsqueeze(0)
+            dy_q, s_dy = quantize_rowwise_int8(dy_scaled)
+            dx = ((dy_q.to(torch.float32) @ w_q.to(torch.float32)) * s_dy.unsqueeze(1)).to(ctx.in_dtype)
         return dx.reshape(*orig_shape[:-1], w_q.shape[1]), None, None, None
 
 
-class INT8FrozenLinear(nn.Module):
-    """Drop-in 1-byte/param frozen linear layer using fused Triton INT8 Tensor Cores (zero transpose, zero int32 HBM)."""
+class INT8FrozenLinear(nn.Linear):
+    """Drop-in 1-byte/param frozen linear layer using fused Triton INT8 Tensor Cores (zero transpose, zero int32 HBM).
 
-    def __init__(self, in_features: int, out_features: int, bias: bool = False) -> None:
-        super().__init__()
-        self.in_features = in_features
-        self.out_features = out_features
-        self.register_buffer("w_q", torch.empty((out_features, in_features), dtype=torch.int8))
-        self.register_buffer("s_w", torch.ones((out_features,), dtype=torch.float32))
+    Subclasses `nn.Linear` (without allocating an FP32 weight parameter) so PEFT `get_peft_model`
+    wraps it cleanly both before and after `convert_frozen_linears_to_int8()`.
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        bias: bool = False,
+        device: torch.device | str | None = None,
+    ) -> None:
+        nn.Module.__init__(self)
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        # Register `w_q` as a frozen Parameter (matching `UnslothGGUFLinear.weight_packed`) so
+        # `model.parameters()` and PEFT's `get_device_map(model)` always observe the module's device.
+        self.w_q = nn.Parameter(
+            torch.empty((self.out_features, self.in_features), dtype=torch.int8, device=device),
+            requires_grad=False,
+        )
+        self.register_buffer("s_w", torch.ones((self.out_features,), dtype=torch.float32, device=device))
         if bias:
-            self.register_buffer("bias", torch.zeros((out_features,), dtype=torch.float32))
+            self.bias = nn.Parameter(
+                torch.zeros((self.out_features,), dtype=torch.float32, device=device),
+                requires_grad=False,
+            )
         else:
-            self.bias = None
+            self.register_parameter("bias", None)
+
+    @property
+    def weight(self) -> torch.Tensor:
+        """Expose `w_q` without allocating so PEFT device/dtype probes work zero-copy."""
+        return self.w_q
+
+    def dequantize_rows(
+        self,
+        start: int,
+        stop: int,
+        dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        """Dequantize vocabulary/output rows `[start:stop]` to dense `[stop - start, in_features]`."""
+        out_dt = dtype or torch.float32
+        w_f = self.w_q[start:stop].to(torch.float32) * self.s_w[start:stop].unsqueeze(1)
+        return w_f if out_dt == torch.float32 else w_f.to(out_dt)
+
+    def gather_rows(
+        self,
+        indices: torch.Tensor,
+        dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        """Dequantize selected rows `indices` to dense `[len(indices), in_features]`."""
+        out_dt = dtype or torch.float32
+        idx = indices.to(self.w_q.device)
+        w_f = self.w_q.index_select(0, idx).to(torch.float32) * self.s_w.index_select(0, idx).unsqueeze(1)
+        return w_f if out_dt == torch.float32 else w_f.to(out_dt)
 
     @classmethod
-    def from_linear(cls, linear: nn.Linear) -> "INT8FrozenLinear":
-        mod = cls(linear.in_features, linear.out_features, bias=(linear.bias is not None))
+    def from_linear(cls, linear: nn.Module) -> "INT8FrozenLinear":
+        """Quantize a frozen `nn.Linear` or duck-typed packed GGUF linear (`dequantize_weight`) to INT8."""
+        in_features = int(linear.in_features)
+        out_features = int(linear.out_features)
+        bias_t = getattr(linear, "bias", None)
+        orig_param = next(linear.parameters(recurse=False), None)
+        orig_dev = orig_param.device if orig_param is not None else torch.device("cpu")
+        # Packed GGUF blocks on CPU decode ~200x faster when temporarily staged on GPU for Triton dequant + INT8 pack.
+        stage_gpu = (
+            orig_dev.type == "cpu"
+            and hasattr(linear, "weight_packed")
+            and callable(getattr(linear, "dequantize_weight", None))
+            and torch.cuda.is_available()
+        )
         with torch.no_grad():
-            w_q, s_w = quantize_rowwise_int8(linear.weight.detach())
-            mod.w_q.copy_(w_q)
-            mod.s_w.copy_(s_w)
-            if linear.bias is not None and mod.bias is not None:
-                mod.bias.copy_(linear.bias.detach().to(torch.float32))
-        return mod.to(linear.weight.device)
+            if stage_gpu:
+                linear.to("cuda:0")
+            try:
+                if callable(getattr(linear, "dequantize_weight", None)):
+                    w = linear.dequantize_weight(torch.float32).detach()
+                else:
+                    w = linear.weight.detach()
+                if w.ndim != 2 or tuple(w.shape) != (out_features, in_features):
+                    raise ValueError(
+                        f"INT8FrozenLinear.from_linear expected 2D weight ({out_features}, {in_features}), "
+                        f"got {tuple(w.shape)} from {type(linear).__name__}."
+                    )
+                target_dev = orig_dev if stage_gpu else w.device
+                w_q, s_w = quantize_rowwise_int8(w)
+                del w
+                mod = cls(in_features, out_features, bias=(bias_t is not None), device=target_dev)
+                mod.w_q.copy_(w_q.to(device=target_dev))
+                mod.s_w.copy_(s_w.to(device=target_dev))
+                del w_q, s_w
+                if bias_t is not None and mod.bias is not None:
+                    mod.bias.copy_(bias_t.detach().to(device=target_dev, dtype=torch.float32))
+            finally:
+                if stage_gpu:
+                    linear.to(orig_dev)
+        return mod
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return _INT8FrozenLinearFn.apply(x, self.w_q, self.s_w, self.bias)
+
+
+def _is_convertible_frozen_linear(child: nn.Module) -> bool:
+    """Return True for eligible frozen `nn.Linear` or duck-typed packed GGUF linears (e.g. `UnslothGGUFLinear`)."""
+    if isinstance(child, INT8FrozenLinear):
+        return False
+    if getattr(child, "_unsloth_packed_lm_head", False):
+        return False
+    if type(child) is nn.Linear:
+        return not child.weight.requires_grad
+    if (
+        callable(getattr(child, "dequantize_weight", None))
+        and hasattr(child, "in_features")
+        and hasattr(child, "out_features")
+    ):
+        # Inspect direct parameters without triggering `child.weight` (which would dequantize GGUF blocks).
+        return not any(p.requires_grad for p in child.parameters(recurse=False))
+    return False
 
 
 def convert_frozen_linears_to_int8(
@@ -372,8 +568,13 @@ def convert_frozen_linears_to_int8(
     *,
     min_dim: int = 256,
     exclude_substrings: tuple[str, ...] = ("lm_head", "router", "shared_expert_gate", "norm"),
+    exclude_class_names: tuple[str, ...] = ("OutputHead",),
 ) -> int:
-    """Replace eligible frozen `nn.Linear` modules (including PEFT `base_layer`) with 1-byte/param `INT8FrozenLinear`.
+    """Replace eligible frozen `nn.Linear` and duck-typed packed GGUF linears (including PEFT `base_layer`)
+    with 1-byte/param `INT8FrozenLinear`.
+
+    Works seamlessly both before and after `get_peft_model` and frees temporary FP32 dequantized
+    weights and replaced GGUF modules immediately so peak RAM/VRAM stays minimal.
 
     Returns the number of linear modules converted.
     """
@@ -384,13 +585,20 @@ def convert_frozen_linears_to_int8(
             low = full_name.lower()
             if any(ex in low for ex in exclude_substrings):
                 continue
-            if type(child) is nn.Linear and not child.weight.requires_grad:
+            cls_name = type(child).__name__
+            if any(ex in cls_name for ex in exclude_class_names):
+                continue
+            if _is_convertible_frozen_linear(child):
+                in_f = int(child.in_features)
+                out_f = int(child.out_features)
                 if (
-                    child.in_features >= min_dim
-                    and child.out_features >= min_dim
-                    and child.in_features % 16 == 0
-                    and child.out_features % 16 == 0
+                    in_f >= min_dim
+                    and out_f >= min_dim
+                    and in_f % 16 == 0
+                    and out_f % 16 == 0
                 ):
-                    setattr(mod, child_name, INT8FrozenLinear.from_linear(child))
+                    new_mod = INT8FrozenLinear.from_linear(child)
+                    setattr(mod, child_name, new_mod)
+                    del child
                     converted += 1
     return converted

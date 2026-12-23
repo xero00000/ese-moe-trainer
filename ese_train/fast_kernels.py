@@ -1,32 +1,363 @@
-"""Zero-build Triton fast-kernel patches for GatedDeltaNet / Qwen4Exp linear-attention layers.
+"""Zero-build Triton fast-kernel patches and GGUF backend activation for hybrid MoE models.
 
-Replaces Transformers' slow pure-PyTorch fallbacks for:
-  1. `causal_conv1d_fn` -> `fla.modules.causal_conv1d.ops.causal_conv1d` (~3x faster, fused SiLU!)
-  2. `torch_chunk_gated_delta_rule` -> `fla.ops.gated_delta_rule.chunk_gated_delta_rule` (fused Triton!)
+Provides:
+  1. `ensure_gguf_triton_kernels` & `get_gguf_kernel_backend_status`: activates real Triton
+     GGUF kernels (`UNSLOTH_GGUF_KERNELS=zoo`) and verifies no silent fallback to pure-PyTorch
+     reference dequantization occurs on PyTorch < 2.14.
+  2. Zero-copy channel-first `causal_conv1d_fn` patch (prefers Unsloth's zero-copy Triton
+     `triton_causal_conv1d`, falling back to FLA's stride-aware `causal_conv1d` without
+     redundant `.transpose(1, 2).contiguous()` copies).
+  3. `install_causal_sdpa_fast_path`: enables `is_causal=True` GQA SDPA (`attention_mask=None`)
+     on Qwen4Exp attention layers whenever sequences fit within the QSA indexer budget.
+  4. Optional `chunk_gated_delta_rule` -> FLA Triton kernel on Ampere+ (cc >= 8.0).
 """
 
 from __future__ import annotations
+
+import os
+import sys
+import warnings
+from typing import Any
 
 import torch
 import torch.nn as nn
 
 
-def install_fla_fast_kernels(enable_fla_gdr: bool = False) -> dict[str, bool]:
-    """Patch `transformers.models.qwen4_exp.modeling_qwen4_exp` to use pure-Triton FLA kernels.
+def ensure_gguf_triton_kernels(*, force_zoo: bool = False) -> str:
+    """Ensure `UNSLOTH_GGUF_KERNELS=zoo` is set so Unsloth uses real Triton GGUF kernels.
 
-    By default enables FLA's pure-Triton `causal_conv1d` (2.63x-2.94x faster across Ampere &
-    Turing GPUs with zero C++ build). `enable_fla_gdr=True` additionally enables FLA's Triton
-    `chunk_gated_delta_rule` on Ampere+ (cc>=8.0) GPUs for long-context (T>=4096) VRAM savings.
+    On PyTorch < 2.14, `unsloth_zoo.gguf_kernels.COMPILE_TRACED_DEQUANTIZE` defaults to
+    `False`, causing Unsloth's `"auto"` mode to silently fall back to pure-PyTorch reference
+    dequantization (and disable fused Triton `grouped_mm` for MoE experts).
+
+    If `unsloth.models.gguf_packed` was already imported and cached `"reference"`, setting
+    `force_zoo=True` clears its resolved-ops cache so the next call resolves `"zoo"`.
     """
-    status = {"causal_conv1d": False, "chunk_gated_delta_rule": False}
+    if force_zoo:
+        os.environ["UNSLOTH_GGUF_KERNELS"] = "zoo"
+    else:
+        os.environ.setdefault("UNSLOTH_GGUF_KERNELS", "zoo")
+
+    choice = os.environ.get("UNSLOTH_GGUF_KERNELS", "auto").strip().lower()
+    gp = sys.modules.get("unsloth.models.gguf_packed")
+    if gp is not None:
+        cached = getattr(gp, "_OPS", None)
+        if isinstance(cached, list) and cached:
+            active_name = getattr(cached[0], "name", "unknown")
+            if choice == "zoo" and active_name == "reference":
+                if force_zoo:
+                    cached.clear()
+                    eager = getattr(gp, "_EAGER_OPS", None)
+                    if isinstance(eager, list):
+                        eager.clear()
+                    gp.gguf_ops()
+                else:
+                    warnings.warn(
+                        "ESE-Train: unsloth.models.gguf_packed resolved 'reference' GGUF backend "
+                        "before UNSLOTH_GGUF_KERNELS=zoo took effect. Call "
+                        "ensure_gguf_triton_kernels(force_zoo=True) or import ese_train before unsloth.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
+    return choice
+
+
+def get_gguf_kernel_backend_status(*, log: bool = False, warn_on_reference: bool = True) -> dict[str, Any]:
+    """Inspect active Unsloth GGUF kernel backend (`unsloth_zoo.gguf_kernels` Triton vs `reference`)."""
+    env_choice = os.environ.get("UNSLOTH_GGUF_KERNELS", "auto").strip().lower()
+    status: dict[str, Any] = {
+        "env_UNSLOTH_GGUF_KERNELS": env_choice,
+        "torch_version": torch.__version__,
+        "gguf_packed_loaded": False,
+        "backend": "unloaded",
+        "is_triton_zoo": False,
+        "has_grouped_mm": False,
+        "compile_traced_dequantize": None,
+        "triton_gguf_available": None,
+    }
+
+    zk = sys.modules.get("unsloth_zoo.gguf_kernels")
+    if zk is not None:
+        status["compile_traced_dequantize"] = bool(getattr(zk, "COMPILE_TRACED_DEQUANTIZE", False))
+        avail_fn = getattr(zk, "gguf_kernels_available", None)
+        if callable(avail_fn):
+            try:
+                status["triton_gguf_available"] = bool(avail_fn())
+            except Exception:
+                status["triton_gguf_available"] = False
+
+    gp = sys.modules.get("unsloth.models.gguf_packed")
+    if gp is not None:
+        status["gguf_packed_loaded"] = True
+        try:
+            ops = gp.gguf_ops()
+            name = str(getattr(ops, "name", "unknown"))
+            status["backend"] = name
+            status["is_triton_zoo"] = name != "reference"
+            status["has_grouped_mm"] = getattr(ops, "grouped_mm", None) is not None
+        except Exception as exc:
+            status["backend"] = f"error:{type(exc).__name__}"
+
+    if log:
+        if status["gguf_packed_loaded"]:
+            if status["is_triton_zoo"]:
+                print(
+                    f"[ESE-Train] GGUF backend: {status['backend']} "
+                    f"(Triton fused/dequant active, grouped_mm={status['has_grouped_mm']}, "
+                    f"UNSLOTH_GGUF_KERNELS={env_choice}, torch={status['torch_version']})",
+                    flush=True,
+                )
+            else:
+                msg = (
+                    f"[ESE-Train] WARNING: GGUF backend fell back to '{status['backend']}' "
+                    f"(pure-PyTorch reference dequant, grouped_mm={status['has_grouped_mm']}, "
+                    f"UNSLOTH_GGUF_KERNELS={env_choice}, torch={status['torch_version']})!"
+                )
+                print(msg, flush=True)
+                if warn_on_reference:
+                    warnings.warn(msg, RuntimeWarning, stacklevel=2)
+        else:
+            print(
+                f"[ESE-Train] GGUF backend pre-configured: UNSLOTH_GGUF_KERNELS={env_choice} "
+                f"(unsloth.models.gguf_packed not yet imported, torch={status['torch_version']})",
+                flush=True,
+            )
+    elif warn_on_reference and status["gguf_packed_loaded"] and not status["is_triton_zoo"]:
+        warnings.warn(
+            f"ESE-Train: Unsloth GGUF backend is '{status['backend']}' instead of Triton zoo "
+            f"(UNSLOTH_GGUF_KERNELS={env_choice}).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+    return status
+
+
+def install_causal_sdpa_fast_path() -> bool:
+    """Enable standard `is_causal=True` GQA SDPA (`attention_mask=None`) on Qwen4Exp attention layers.
+
+    When `attention_mask is None`, `past_key_values is None`, `_attn_implementation != "eager"`,
+    and `seq_len < indexer.token_budget + indexer.compress_ratio`, QSA selects 100% of causal
+    tokens. Skipping the 4D mask & indexer allows PyTorch SDPA to dispatch directly to
+    FlashAttention / cuDNN causal GQA without allocating `[B, 1, T, T]` masks or repeating KV heads.
+    """
+    try:
+        import transformers.models.qwen4_exp.modeling_qwen4_exp as q4m
+    except Exception:
+        return False
+
+    attn_cls = getattr(q4m, "Qwen4ExpTextAttention", None)
+    if attn_cls is None:
+        return False
+    if getattr(attn_cls.forward, "_ese_causal_sdpa_patched", False):
+        return True
+
+    orig_forward = attn_cls.forward
+
+    def _causal_sdpa_attention_forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attention_mask: torch.Tensor | None = None,
+        past_key_values=None,
+        **kwargs,
+    ):
+        output_attentions = kwargs.get("output_attentions")
+        if output_attentions is None:
+            output_attentions = getattr(self.config, "output_attentions", False)
+        attn_impl = getattr(self.config, "_attn_implementation", "sdpa") or "sdpa"
+        indexer = getattr(self, "indexer", None)
+        seq_len = hidden_states.shape[1]
+        within_budget = (
+            indexer is None
+            or seq_len < int(indexer.token_budget) + int(indexer.compress_ratio)
+        )
+
+        if (
+            attention_mask is None
+            and past_key_values is None
+            and not output_attentions
+            and attn_impl != "eager"
+            and within_budget
+        ):
+            cos, sin = (x[:, -seq_len:, :] for x in position_embeddings)
+            input_shape = hidden_states.shape[:-1]
+            hidden_shape = (*input_shape, -1, self.head_dim)
+
+            query_states, gate = torch.chunk(
+                self.q_proj(hidden_states).view(*input_shape, -1, self.head_dim * 2), 2, dim=-1
+            )
+            gate = gate.reshape(*input_shape, -1)
+
+            query_states = self.q_norm(query_states.view(hidden_shape)).transpose(1, 2)
+            key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+            value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+
+            if query_states.dtype in (torch.float16, torch.bfloat16) and cos.dtype != query_states.dtype:
+                cos = cos.to(query_states.dtype)
+                sin = sin.to(query_states.dtype)
+            query_states, key_states = q4m.apply_rotary_pos_emb(query_states, key_states, cos, sin)
+            if query_states.dtype != value_states.dtype:
+                query_states = query_states.to(value_states.dtype)
+                key_states = key_states.to(value_states.dtype)
+
+            attention_interface = q4m.ALL_ATTENTION_FUNCTIONS.get_interface(
+                attn_impl, q4m.eager_attention_forward
+            )
+            attn_kwargs = {**kwargs, "is_causal": True}
+            attn_output, attn_weights = attention_interface(
+                self,
+                query_states,
+                key_states,
+                value_states,
+                None,
+                dropout=0.0 if not self.training else self.attention_dropout,
+                scaling=self.scaling,
+                **attn_kwargs,
+            )
+            attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+            attn_output = (attn_output * torch.sigmoid(gate)).to(value_states.dtype)
+            return self.o_proj(attn_output), attn_weights
+
+        return orig_forward(
+            self,
+            hidden_states,
+            position_embeddings,
+            attention_mask,
+            past_key_values=past_key_values,
+            **kwargs,
+        )
+
+    _causal_sdpa_attention_forward._ese_causal_sdpa_patched = True  # type: ignore[attr-defined]
+    _causal_sdpa_attention_forward._ese_orig_forward = orig_forward  # type: ignore[attr-defined]
+    attn_cls.forward = _causal_sdpa_attention_forward
+    return True
+
+
+def _zero_copy_causal_conv1d_wrapper(
+    hidden_states: torch.Tensor,
+    weight: nn.Parameter,
+    bias: nn.Parameter | None = None,
+    activation: str | None = None,
+    *,
+    unsloth_triton_conv=None,
+    fla_causal_conv1d=None,
+    fallback_fn=None,
+    act2fn=None,
+    **kwargs,
+) -> torch.Tensor:
+    """Channel-first `[B, D, T]` causal depthwise conv1d without redundant transpose-contiguous copies."""
+    act = activation if activation in ("silu", "swish", None) else None
+    seq_idx = kwargs.get("seq_idx")
+
+    # Fast path 1: Unsloth's zero-copy channel-first Triton kernel (takes [B, D, T] view directly,
+    # reads/writes channel-last without copying, handles mixed weight/bias dtypes natively!).
+    if (
+        unsloth_triton_conv is not None
+        and hidden_states.is_cuda
+        and hidden_states.ndim == 3
+        and weight.ndim == 2
+        and 1 <= weight.shape[1] <= 8
+        and weight.is_contiguous()
+        and (bias is None or bias.is_contiguous())
+        and activation in (None, "silu", "swish")
+    ):
+        w = weight if weight.device == hidden_states.device else weight.to(hidden_states.device)
+        b = (
+            None
+            if bias is None
+            else (bias if bias.device == hidden_states.device else bias.to(hidden_states.device))
+        )
+        out = unsloth_triton_conv(hidden_states, w, b, activation=act, seq_idx=seq_idx)
+        return out if out.dtype == hidden_states.dtype else out.to(hidden_states.dtype)
+
+    # Fast path 2: FLA's stride-aware Triton causal_conv1d (`@input_guard(no_guard_contiguous=["x"])`).
+    # Pass zero-copy `hidden_states.transpose(1, 2)` view directly (NO `.contiguous()` copy!).
+    if fla_causal_conv1d is not None and hidden_states.is_cuda:
+        x_btd = hidden_states.transpose(1, 2)
+        w = (
+            weight
+            if (weight.dtype == x_btd.dtype and weight.device == x_btd.device)
+            else weight.to(dtype=x_btd.dtype, device=x_btd.device)
+        )
+        b = (
+            None
+            if bias is None
+            else (
+                bias
+                if (bias.dtype == x_btd.dtype and bias.device == x_btd.device)
+                else bias.to(dtype=x_btd.dtype, device=x_btd.device)
+            )
+        )
+        out_btd, _ = fla_causal_conv1d(x_btd, weight=w, bias=b, activation=act)
+        out = out_btd.transpose(1, 2)
+        if activation is not None and act is None and act2fn is not None:
+            out = act2fn[activation](out)
+        return out if out.dtype == hidden_states.dtype else out.to(hidden_states.dtype)
+
+    if fallback_fn is not None:
+        return fallback_fn(hidden_states, weight, bias=bias, activation=activation, **kwargs)
+
+    # Pure PyTorch reference fallback (exact [B, D, T] channel-first causal conv1d)
+    _, hidden_size, seq_len = hidden_states.shape
+    padding = weight.shape[-1] - 1
+    out = torch.nn.functional.conv1d(
+        hidden_states.to(weight.dtype),
+        weight=weight.unsqueeze(1),
+        bias=bias,
+        padding=padding,
+        groups=hidden_size,
+    )[..., :seq_len]
+    if activation is not None:
+        if act2fn is not None and activation in act2fn:
+            out = act2fn[activation](out)
+        elif activation in ("silu", "swish"):
+            out = torch.nn.functional.silu(out)
+        else:
+            raise ValueError(f"Unsupported activation: {activation}")
+    return out.to(hidden_states.dtype)
+
+
+def install_fla_fast_kernels(enable_fla_gdr: bool = False) -> dict[str, bool]:
+    """Patch `transformers.models.qwen4_exp.modeling_qwen4_exp` with zero-copy Triton fast kernels.
+
+    Enables:
+      - Zero-copy channel-first Triton `causal_conv1d` (Unsloth Triton kernel or stride-aware FLA
+        kernel without redundant `.transpose(1, 2).contiguous()` copies).
+      - Safe `is_causal=True` GQA SDPA fast path within QSA budget (`causal_sdpa_fast_path`).
+      - Optional FLA pure-Triton `chunk_gated_delta_rule` on Ampere+ (cc >= 8.0) when
+        `enable_fla_gdr=True`.
+    """
+    ensure_gguf_triton_kernels()
+    status = {
+        "causal_conv1d": False,
+        "causal_sdpa_fast_path": False,
+        "chunk_gated_delta_rule": False,
+    }
     try:
         import transformers.models.qwen4_exp.modeling_qwen4_exp as q4m
     except Exception:
         return status
 
-    # 1. Pure-Triton fused causal_conv1d (matches [B, D, T] layout & signature of transformers' causal_conv1d_fn)
+    # 1. Zero-copy channel-first Triton causal_conv1d (prefers Unsloth's zero-copy Triton kernel,
+    #    falls back to FLA's stride-aware causal_conv1d without `.contiguous()` copies).
+    unsloth_triton_conv = None
+    try:
+        from unsloth_zoo.temporary_patches.gdn_causal_conv1d import triton_causal_conv1d as _u_conv
+
+        unsloth_triton_conv = _u_conv
+    except Exception:
+        pass
+
+    fla_causal_conv1d = None
     try:
         from fla.modules.causal_conv1d.ops import causal_conv1d as _fla_causal_conv1d
+
+        fla_causal_conv1d = _fla_causal_conv1d
+    except Exception:
+        pass
+
+    if unsloth_triton_conv is not None or fla_causal_conv1d is not None:
+        orig_conv_fn = getattr(q4m.causal_conv1d_fn, "_ese_orig_fn", q4m.causal_conv1d_fn)
 
         def _triton_causal_conv1d_fn(
             hidden_states: torch.Tensor,
@@ -35,28 +366,33 @@ def install_fla_fast_kernels(enable_fla_gdr: bool = False) -> dict[str, bool]:
             activation: str | None = None,
             **kwargs,
         ) -> torch.Tensor:
-            # hidden_states: [B, D, T] -> FLA expects [B, T, D]
-            x_btd = hidden_states.transpose(1, 2).contiguous()
-            w = weight.to(dtype=x_btd.dtype, device=x_btd.device)
-            b = bias.to(dtype=x_btd.dtype, device=x_btd.device) if bias is not None else None
-            act = activation if activation in ("silu", "swish", None) else None
-            out_btd, _ = _fla_causal_conv1d(x_btd, weight=w, bias=b, activation=act)
-            out = out_btd.transpose(1, 2)
-            if activation is not None and act is None:
-                out = q4m.ACT2FN[activation](out)
-            return out.to(hidden_states.dtype)
+            return _zero_copy_causal_conv1d_wrapper(
+                hidden_states,
+                weight,
+                bias=bias,
+                activation=activation,
+                unsloth_triton_conv=unsloth_triton_conv,
+                fla_causal_conv1d=fla_causal_conv1d,
+                fallback_fn=orig_conv_fn,
+                act2fn=q4m.ACT2FN,
+                **kwargs,
+            )
 
+        _triton_causal_conv1d_fn._ese_orig_fn = orig_conv_fn  # type: ignore[attr-defined]
         q4m.causal_conv1d_fn = _triton_causal_conv1d_fn
         status["causal_conv1d"] = True
-    except Exception:
-        pass
 
-    # 2. Optional pure-Triton fused chunk_gated_delta_rule (Ampere+ cc>=8.0 only)
+    # 2. Safe causal SDPA fast path (eliminates 4D mask & KV repeat within QSA budget)
+    status["causal_sdpa_fast_path"] = install_causal_sdpa_fast_path()
+
+    # 3. Optional pure-Triton fused chunk_gated_delta_rule (Ampere+ cc>=8.0 only)
     if enable_fla_gdr:
         try:
             from fla.ops.gated_delta_rule import chunk_gated_delta_rule as _fla_chunk_gdr
 
-            _orig_chunk_gdr = q4m.torch_chunk_gated_delta_rule
+            _orig_chunk_gdr = getattr(
+                q4m.torch_chunk_gated_delta_rule, "_ese_orig_fn", q4m.torch_chunk_gated_delta_rule
+            )
 
             def _triton_chunk_gdr(
                 query: torch.Tensor,
@@ -98,6 +434,7 @@ def install_fla_fast_kernels(enable_fla_gdr: bool = False) -> dict[str, bool]:
                     **kwargs,
                 )
 
+            _triton_chunk_gdr._ese_orig_fn = _orig_chunk_gdr  # type: ignore[attr-defined]
             q4m.torch_chunk_gated_delta_rule = _triton_chunk_gdr
             status["chunk_gated_delta_rule"] = True
         except Exception:

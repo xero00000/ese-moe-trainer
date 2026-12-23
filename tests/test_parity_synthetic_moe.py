@@ -1,17 +1,28 @@
-"""Exact numerical parity test: Reference single-GPU PyTorch autograd vs 3-GPU Heterogeneous Layer-Major Streaming.
+"""Exact numerical parity test suite for ESE-Train.
 
-Tests:
+Tests (GPU parity + Sprint-1 CPU/GPU unit tests):
   1. Synthetic 12-layer Sparse MoE (frozen routed experts + trainable shared-backbone LoRA):
-     - Exact forward loss & per-layer LoRA gradient parity across:
-       * Stage 0 (cuda:0 RTX 3060 Ti, BF16, static resident)
-       * Stage 1 (cuda:1 RTX 2080 SUPER, FP16 with local grad scale, static resident)
-       * Stage 2 (cuda:2 RTX 3080, BF16, 2-slot double-buffered pinned-RAM expert streaming ring!)
-  2. Exact Chunked FP32 Async REINFORCE-K loss & gradient parity vs full-logit PyTorch reference.
+     - Exact forward loss & per-layer LoRA gradient parity across heterogeneous GPUs & double-buffered streaming.
+  2. Exact Chunked / Vocab-Tiled FP32 Async REINFORCE-K loss & gradient parity vs full-logit PyTorch reference.
+  3. Exact Pairwise Memory-Constant RPO-DPO parity.
+  4. Native INT8 Tensor Core Frozen-Linear + LoRA parity (Ampere + Turing).
+  5. Sprint-1 Upgrade Unit Tests (runnable on CPU or CUDA):
+     - Triton GGUF backend activation (`UNSLOTH_GGUF_KERNELS=zoo`) & diagnostics.
+     - Duck-typed `FakeGGUFLinear` (`dequantize_weight`) INT8 conversion + PEFT wrapping before & after
+       `get_peft_model` + Turing `sm_75` column-major cache/scratch transpose logic.
+     - Single-decode vocab-tiled online-softmax `lm_head` exact loss & `dH` parity across
+       `nn.Linear` (frozen & trainable, FP32 & BF16), `INT8FrozenLinear`, and `FakeGGUFOutputHead`
+       (verifying 1x single-pass decode count for Fwd+Bwd!).
+     - Compute-dtype LoRA (`lora_fp32=False`), `FP32StateAdamW` FP32 optimizer states,
+       zero-copy `causal_conv1d` wrapper, `Qwen4Exp` causal SDPA fast path (`allow_is_causal_skip`),
+       and fused multi-device `torch._foreach_norm` gradient clipping parity.
 """
 
 from __future__ import annotations
 
+import argparse
 import copy
+import os
 import sys
 from pathlib import Path
 
@@ -21,11 +32,31 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+import ese_train
+from ese_train.fast_kernels import (
+    _zero_copy_causal_conv1d_wrapper,
+    ensure_gguf_triton_kernels,
+    get_gguf_kernel_backend_status,
+    install_causal_sdpa_fast_path,
+)
 from ese_train.hardware import probe_rig
-from ese_train.layer_major import LayerMajorEngine
-from ese_train.loss import chunked_reinforce_k_loss, chunked_sft_cross_entropy
+from ese_train.int8_ops import (
+    INT8FrozenLinear,
+    _get_col_major_int8,
+    clear_sm75_transpose_cache,
+    convert_frozen_linears_to_int8,
+)
+from ese_train.layer_major import LayerMajorEngine, clip_grad_norm_multi_device_
+from ese_train.loss import (
+    chunked_reinforce_k_loss,
+    chunked_sequence_logprob,
+    chunked_sft_cross_entropy,
+    compute_rpo_dpo_pair_weights,
+    vocab_tiled_token_logprobs,
+)
 from ese_train.model_adapter import GenericHFMoEAdapter
 from ese_train.planner import LayerSizeInfo, plan_placement
+from ese_train.trainer import FP32StateAdamW, build_optimizer
 
 
 class FrozenLinearWithLoRA(nn.Module):
@@ -38,7 +69,8 @@ class FrozenLinearWithLoRA(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         base = F.linear(x, self.weight.to(x.dtype))
-        delta = F.linear(F.linear(x.float(), self.lora_A), self.lora_B) * self.scaling
+        x_lora = x.to(self.lora_A.dtype)
+        delta = F.linear(F.linear(x_lora, self.lora_A), self.lora_B) * self.scaling
         return base + delta.to(x.dtype)
 
 
@@ -368,9 +400,534 @@ def test_int8_frozen_lora_multigpu_parity() -> None:
     print("  PASS: Native INT8 Tensor Core LoRA parity > 0.9995 across all GPUs!\n")
 
 
-if __name__ == "__main__":
+class FakeGGUFLinear(nn.Module):
+    """Duck-typed packed GGUF linear (mirrors `UnslothGGUFLinear.dequantize_weight` without Unsloth import)."""
+
+    def __init__(self, in_features: int, out_features: int, *, bias: bool = False, device: torch.device | str = "cpu") -> None:
+        super().__init__()
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.compute_dtype = torch.float32
+        # Store quantized uint8-style packed payload + exact FP32 reference scale so dequantize_weight is deterministic
+        raw = torch.randn(out_features, in_features, device=device, dtype=torch.float32) * 0.04
+        scale = raw.abs().amax(dim=-1, keepdim=True).clamp(min=1e-8) / 127.0
+        q_i8 = torch.clamp((raw / scale).round(), -127, 127).to(torch.int8)
+        self.weight_packed = nn.Parameter(q_i8.view(torch.uint8), requires_grad=False)
+        self.register_buffer("_scale", scale.squeeze(-1))
+        if bias:
+            self.bias = nn.Parameter(torch.randn(out_features, device=device, dtype=torch.float32) * 0.05, requires_grad=False)
+        else:
+            self.register_parameter("bias", None)
+        self.dequant_calls = 0
+
+    def dequantize_weight(self, dtype: torch.dtype | None = None) -> torch.Tensor:
+        self.dequant_calls += 1
+        w = self.weight_packed.view(torch.int8).to(torch.float32) * self._scale.unsqueeze(1)
+        out_dt = dtype or self.compute_dtype
+        return w if out_dt == torch.float32 else w.to(out_dt)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = self.dequantize_weight(x.dtype)
+        b = self.bias.to(x.dtype) if self.bias is not None else None
+        return F.linear(x, w, b)
+
+
+class FakeGGUFOutputHead(nn.Module):
+    """Duck-typed packed GGUF output head mirroring `UnslothGGUFOutputHead` (`unsloth_decode_rows`)."""
+
+    _unsloth_packed_lm_head = True
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        *,
+        bias: bool = False,
+        provide_gather: bool = True,
+        dtype: torch.dtype = torch.float32,
+        device: torch.device | str = "cpu",
+    ) -> None:
+        super().__init__()
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.compute_dtype = dtype
+        self.register_buffer("_ref_weight", torch.randn(out_features, in_features, device=device, dtype=dtype) * 0.05)
+        if bias:
+            self.register_buffer("bias", torch.randn(out_features, device=device, dtype=torch.float32) * 0.03)
+        else:
+            self.bias = None
+        self.decode_row_calls = 0
+        self.decoded_rows_total = 0
+        self.gather_row_calls = 0
+        if not provide_gather:
+            # Remove unsloth_gather_rows on this instance to exercise sync-free in-loop gather fallback
+            self.unsloth_gather_rows = None  # type: ignore[assignment]
+
+    def unsloth_decode_rows(self, start: int, stop: int, dtype: torch.dtype | None = None) -> torch.Tensor:
+        self.decode_row_calls += 1
+        self.decoded_rows_total += int(stop - start)
+        dt = dtype or self.compute_dtype
+        return self._ref_weight[start:stop].to(dt)
+
+    def unsloth_gather_rows(self, index: torch.Tensor, dtype: torch.dtype | None = None) -> torch.Tensor:
+        self.gather_row_calls += 1
+        dt = dtype or self.compute_dtype
+        return self._ref_weight.index_select(0, index.to(self._ref_weight.device)).to(dt)
+
+    def dequantize_weight(self, dtype: torch.dtype | None = None) -> torch.Tensor:
+        dt = dtype or self.compute_dtype
+        return self._ref_weight.to(dt)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        w = self._ref_weight.to(x.dtype)
+        b = self.bias.to(x.dtype) if self.bias is not None else None
+        return F.linear(x, w, b)
+
+
+def test_gguf_triton_backend_gating() -> None:
+    print("=== Test 5: GGUF Triton Backend Activation & Diagnostics ===")
+    assert os.environ.get("UNSLOTH_GGUF_KERNELS") == "zoo", (
+        f"Expected UNSLOTH_GGUF_KERNELS='zoo' after importing ese_train, got {os.environ.get('UNSLOTH_GGUF_KERNELS')!r}"
+    )
+    assert ensure_gguf_triton_kernels() == "zoo"
+    st = get_gguf_kernel_backend_status(log=False, warn_on_reference=False)
+    assert st["env_UNSLOTH_GGUF_KERNELS"] == "zoo"
+    assert "torch_version" in st and "backend" in st
+    print(f"  PASS: UNSLOTH_GGUF_KERNELS={st['env_UNSLOTH_GGUF_KERNELS']}, backend={st['backend']}, torch={st['torch_version']}\n")
+
+
+def test_fake_gguf_int8_conversion_and_peft(device: torch.device | str = "cpu") -> None:
+    print(f"=== Test 6: FakeGGUFLinear INT8 Conversion, PEFT Wrapping & sm_75 Cache ({device}) ===")
+    torch.manual_seed(2026)
+    dev = torch.device(device)
+
+    class ToyGGUFModel(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.q_proj = FakeGGUFLinear(256, 256, bias=False, device=dev)
+            self.k_proj = FakeGGUFLinear(256, 256, bias=True, device=dev)
+            self.small_proj = FakeGGUFLinear(64, 256, bias=False, device=dev)  # < min_dim -> skipped
+            self.router = FakeGGUFLinear(256, 256, bias=False, device=dev)     # excluded substring
+            self.lm_head = FakeGGUFOutputHead(256, 512, device=dev)            # packed head -> skipped
+            self.trainable_lin = nn.Linear(256, 256, bias=False, device=dev)   # requires_grad=True -> skipped
+
+    # A. Direct conversion on FakeGGUFLinear (with and without bias) + Fwd/Bwd parity
+    m_ref = ToyGGUFModel()
+    m_i8 = copy.deepcopy(m_ref)
+    n_conv = convert_frozen_linears_to_int8(m_i8, min_dim=256)
+    assert n_conv == 2, f"Expected exactly 2 converted FakeGGUFLinear modules (q_proj, k_proj), got {n_conv}"
+    assert isinstance(m_i8.q_proj, INT8FrozenLinear)
+    assert isinstance(m_i8.k_proj, INT8FrozenLinear)
+    assert m_i8.q_proj.bias is None and m_i8.k_proj.bias is not None
+    assert isinstance(m_i8.small_proj, FakeGGUFLinear)
+    assert isinstance(m_i8.router, FakeGGUFLinear)
+    assert isinstance(m_i8.lm_head, FakeGGUFOutputHead)
+    assert type(m_i8.trainable_lin) is nn.Linear
+    # Idempotence check
+    assert convert_frozen_linears_to_int8(m_i8, min_dim=256) == 0
+
+    for attr in ("q_proj", "k_proj"):
+        x_ref = torch.randn(32, 256, device=dev, dtype=torch.float32, requires_grad=True)
+        x_i8 = x_ref.detach().clone().requires_grad_(True)
+        dy = torch.randn(32, 256, device=dev, dtype=torch.float32)
+        y_ref = getattr(m_ref, attr)(x_ref)
+        y_ref.backward(dy)
+        y_i8 = getattr(m_i8, attr)(x_i8)
+        y_i8.backward(dy)
+        cos_y = F.cosine_similarity(y_ref.flatten(), y_i8.float().flatten(), dim=0).item()
+        cos_dx = F.cosine_similarity(x_ref.grad.flatten(), x_i8.grad.float().flatten(), dim=0).item()
+        print(f"  FakeGGUFLinear->{attr}: cos_y={cos_y:.6f}, cos_dx={cos_dx:.6f}")
+        assert cos_y > 0.9995 and cos_dx > 0.9995
+
+    # B. PEFT wrapping BOTH AFTER and BEFORE convert_frozen_linears_to_int8!
+    from peft import LoraConfig, get_peft_model
+
+    class TinyPEFTNet(nn.Module):
+        def __init__(self, use_fake_gguf: bool) -> None:
+            super().__init__()
+            if use_fake_gguf:
+                # Subclass nn.Linear like UnslothGGUFLinear does so PEFT wraps it before conversion
+                class SubclassGGUFLinear(nn.Linear):
+                    def __init__(self_inner) -> None:
+                        nn.Module.__init__(self_inner)
+                        self_inner.in_features = 256
+                        self_inner.out_features = 256
+                        raw = torch.randn(256, 256, device=dev, dtype=torch.float32) * 0.04
+                        self_inner.weight_packed = nn.Parameter(raw, requires_grad=False)
+                        self_inner.register_parameter("bias", None)
+
+                    @property
+                    def weight(self_inner) -> torch.Tensor:
+                        return self_inner.weight_packed
+
+                    def dequantize_weight(self_inner, dtype: torch.dtype | None = None) -> torch.Tensor:
+                        return self_inner.weight_packed.to(dtype or torch.float32)
+
+                    def forward(self_inner, x: torch.Tensor) -> torch.Tensor:
+                        return F.linear(x, self_inner.dequantize_weight(x.dtype))
+
+                self.proj = SubclassGGUFLinear()
+            else:
+                self.proj = nn.Linear(256, 256, bias=False, device=dev)
+                self.proj.weight.requires_grad_(False)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.proj(x)
+
+    lora_cfg = LoraConfig(r=8, lora_alpha=16, lora_dropout=0.0, bias="none", target_modules=["proj"])
+
+    # Order 1: get_peft_model FIRST, THEN convert_frozen_linears_to_int8 (base_layer is GGUF linear!)
+    m_after = get_peft_model(TinyPEFTNet(use_fake_gguf=True), lora_cfg)
+    assert convert_frozen_linears_to_int8(m_after, min_dim=256) == 1
+    assert isinstance(m_after.base_model.model.proj.base_layer, INT8FrozenLinear)
+    x1 = torch.randn(16, 256, device=dev, requires_grad=True)
+    y1 = m_after(x1)
+    y1.sum().backward()
+    assert x1.grad is not None and torch.isfinite(x1.grad).all()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in m_after.parameters() if p.requires_grad)
+
+    # Order 2: convert_frozen_linears_to_int8 FIRST, THEN get_peft_model!
+    m_before_base = TinyPEFTNet(use_fake_gguf=False)
+    assert convert_frozen_linears_to_int8(m_before_base, min_dim=256) == 1
+    assert isinstance(m_before_base.proj, INT8FrozenLinear)
+    m_before = get_peft_model(m_before_base, lora_cfg)
+    assert isinstance(m_before.base_model.model.proj.base_layer, INT8FrozenLinear)
+    x2 = torch.randn(16, 256, device=dev, requires_grad=True)
+    y2 = m_before(x2)
+    y2.sum().backward()
+    assert x2.grad is not None and torch.isfinite(x2.grad).all()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in m_before.parameters() if p.requires_grad)
+
+    # C. Turing sm_75 column-major transpose cache & reusable scratch helper verification
+    clear_sm75_transpose_cache()
+    w_q = torch.randint(-127, 127, (128, 64), device=dev, dtype=torch.int8)
+    # Forward passes w_q.t() which is ALREADY col-major -> zero-copy identity!
+    wt = w_q.t()
+    assert _get_col_major_int8(wt) is wt
+    # Backward passes row-major w_q -> 1st call populates cache, 2nd call hits exact same buffer!
+    col1 = _get_col_major_int8(w_q, max_cache_bytes=64 * 1024)
+    col2 = _get_col_major_int8(w_q, max_cache_bytes=64 * 1024)
+    assert col1.shape == w_q.shape and col1.stride() == (1, w_q.shape[0])
+    assert torch.equal(col1, w_q)
+    assert col1.data_ptr() == col2.data_ptr(), "Expected cache hit reusing same col-major buffer!"
+    # Mutation invalidates cache via _version
+    w_q[0, 0] = -w_q[0, 0] if w_q[0, 0] != 0 else 1
+    col3 = _get_col_major_int8(w_q, max_cache_bytes=64 * 1024)
+    assert torch.equal(col3, w_q), "Cache failed to invalidate on tensor mutation!"
+    # Oversized fallback reuses single per-device scratch buffer without allocation churn
+    big = torch.randint(-127, 127, (256, 256), device=dev, dtype=torch.int8)
+    s1 = _get_col_major_int8(big, max_cache_bytes=1024)
+    s2 = _get_col_major_int8(big, max_cache_bytes=1024)
+    assert s1.stride() == (1, 256) and torch.equal(s1, big)
+    assert s1.data_ptr() == s2.data_ptr(), "Expected oversized fallback to reuse scratch buffer!"
+    clear_sm75_transpose_cache()
+    print("  PASS: FakeGGUFLinear conversion, PEFT (before & after), and sm_75 col-major cache verified!\n")
+
+
+def test_vocab_tiled_online_softmax_parity(device: torch.device | str = "cpu") -> None:
+    print(f"=== Test 7: Vocab-Tiled Online-Softmax lm_head Parity ({device}) ===")
+    torch.manual_seed(314)
+    dev = torch.device(device)
+    B, T, H, V = 2, 48, 256, 1536
+    vocab_chunk = 384  # 4 vocab tiles!
+
+    labels = torch.randint(0, V, (B, T), device=dev)
+    labels[:, :8] = -100  # prompt masking
+
+    # Helper to verify CE loss, per-token logp, and dH (plus optional dW/dB) against exact F.cross_entropy
+    def _check_head(
+        name: str,
+        head: nn.Module,
+        ref_w: torch.Tensor,
+        ref_b: torch.Tensor | None,
+        h_dtype: torch.dtype,
+        *,
+        trainable: bool = False,
+        tol_abs: float = 1e-4,
+    ) -> None:
+        h_base = torch.randn(B, T, H, device=dev, dtype=h_dtype)
+        h_ref = h_base.detach().clone().requires_grad_(True)
+        h_vt = h_base.detach().clone().requires_grad_(True)
+
+        w_ref = ref_w.detach().clone().requires_grad_(trainable)
+        b_ref = ref_b.detach().clone().requires_grad_(trainable) if ref_b is not None else None
+
+        # Reference full-logit FP32 cross-entropy
+        logits_ref = F.linear(h_ref[:, :-1].float(), w_ref.float(), b_ref.float() if b_ref is not None else None)
+        loss_ref = F.cross_entropy(logits_ref.reshape(-1, V), labels[:, 1:].reshape(-1), ignore_index=-100)
+        loss_ref.backward()
+
+        # Vocab-tiled online-softmax CE
+        loss_vt, n_valid = chunked_sft_cross_entropy(
+            h_vt, head, labels, vocab_chunk_size=vocab_chunk, prefer_cce=False
+        )
+        loss_vt.backward()
+
+        assert n_valid == int((labels[:, 1:] != -100).sum().item())
+        loss_diff = abs(float(loss_ref.item()) - float(loss_vt.item()))
+        dh_diff = float((h_ref.grad.float() - h_vt.grad.float()).abs().max().item())
+        dh_cos = float(F.cosine_similarity(h_ref.grad.float().flatten(), h_vt.grad.float().flatten(), dim=0).item())
+        print(f"  [{name:34s}] CE diff={loss_diff:.2e} | dH max_diff={dh_diff:.2e}, cos={dh_cos:.7f}")
+        assert loss_diff < tol_abs, f"{name} CE loss diff too large: {loss_diff}"
+        assert dh_diff < tol_abs and dh_cos > 0.99999, f"{name} dH parity failed: diff={dh_diff}, cos={dh_cos}"
+
+        if trainable and type(head) is nn.Linear:
+            dw_diff = float((w_ref.grad.float() - head.weight.grad.float()).abs().max().item())
+            assert dw_diff < tol_abs, f"{name} dW diff too large: {dw_diff}"
+            if b_ref is not None and head.bias is not None:
+                db_diff = float((b_ref.grad.float() - head.bias.grad.float()).abs().max().item())
+                assert db_diff < tol_abs, f"{name} dB diff too large: {db_diff}"
+            head.zero_grad(set_to_none=True)
+
+        # Also check chunked_sequence_logprob parity (used by RPO-DPO!)
+        h_lp_ref = h_base.detach().clone().requires_grad_(True)
+        h_lp_vt = h_base.detach().clone().requires_grad_(True)
+        w_ref2 = ref_w.detach().clone().requires_grad_(False)
+        b_ref2 = ref_b.detach().clone().requires_grad_(False) if ref_b is not None else None
+        logits_lp = F.linear(h_lp_ref[:, :-1].float(), w_ref2.float(), b_ref2.float() if b_ref2 is not None else None)
+        lp_ref = -F.cross_entropy(logits_lp.reshape(-1, V), labels[:, 1:].reshape(-1), ignore_index=-100, reduction="sum")
+        lp_ref.backward()
+
+        lp_vt, n_lp = chunked_sequence_logprob(h_lp_vt, head, labels, vocab_chunk_size=vocab_chunk)
+        lp_vt.backward()
+        assert n_lp == n_valid
+        lp_rel = abs(float(lp_ref.item()) - float(lp_vt.item())) / max(1.0, abs(float(lp_ref.item())))
+        lp_dh_cos = float(F.cosine_similarity(h_lp_ref.grad.float().flatten(), h_lp_vt.grad.float().flatten(), dim=0).item())
+        assert lp_rel < tol_abs and lp_dh_cos > 0.99999, f"{name} logp parity failed: rel={lp_rel}, cos={lp_dh_cos}"
+        if trainable and type(head) is nn.Linear:
+            head.zero_grad(set_to_none=True)
+
+    # 1. Frozen nn.Linear (FP32, no bias & with bias)
+    lin_f32 = nn.Linear(H, V, bias=False, device=dev, dtype=torch.float32)
+    lin_f32.weight.requires_grad_(False)
+    _check_head("nn.Linear frozen fp32", lin_f32, lin_f32.weight, None, torch.float32, tol_abs=1e-5)
+
+    lin_f32_b = nn.Linear(H, V, bias=True, device=dev, dtype=torch.float32)
+    lin_f32_b.weight.requires_grad_(False)
+    lin_f32_b.bias.requires_grad_(False)
+    _check_head("nn.Linear frozen fp32+bias", lin_f32_b, lin_f32_b.weight, lin_f32_b.bias, torch.float32, tol_abs=1e-5)
+
+    # 2. Trainable nn.Linear (FP32 + bias -> tests 2-pass dH, dW, dB!)
+    lin_tr = nn.Linear(H, V, bias=True, device=dev, dtype=torch.float32)
+    _check_head("nn.Linear trainable fp32+bias", lin_tr, lin_tr.weight, lin_tr.bias, torch.float32, trainable=True, tol_abs=1e-5)
+
+    # 3. Frozen nn.Linear BF16
+    lin_bf16 = nn.Linear(H, V, bias=False, device=dev, dtype=torch.bfloat16)
+    lin_bf16.weight.requires_grad_(False)
+    _check_head("nn.Linear frozen bf16", lin_bf16, lin_bf16.weight, None, torch.bfloat16, tol_abs=5e-4)
+
+    # 4. INT8FrozenLinear as lm_head
+    i8_head = INT8FrozenLinear.from_linear(lin_f32_b)
+    i8_ref_w = i8_head.dequantize_rows(0, V, torch.float32)
+    _check_head("INT8FrozenLinear+bias", i8_head, i8_ref_w, i8_head.bias, torch.float32, tol_abs=1e-5)
+
+    # 5. FakeGGUFOutputHead (with unsloth_gather_rows) -> ALSO verify exact 1x single-pass decode count!
+    gguf_head = FakeGGUFOutputHead(H, V, bias=False, provide_gather=True, dtype=torch.float32, device=dev)
+    _check_head("FakeGGUFOutputHead (gather)", gguf_head, gguf_head._ref_weight, None, torch.float32, tol_abs=1e-5)
+    # Run one isolated Fwd+Bwd and assert the entire vocab V is decoded EXACTLY ONCE (not twice, not 72x)!
+    gguf_head.decode_row_calls = 0
+    gguf_head.decoded_rows_total = 0
+    gguf_head.gather_row_calls = 0
+    h_cnt = torch.randn(B, T, H, device=dev, dtype=torch.float32, requires_grad=True)
+    loss_cnt, _ = chunked_sft_cross_entropy(h_cnt, gguf_head, labels, vocab_chunk_size=vocab_chunk, prefer_cce=False)
+    loss_cnt.backward()
+    assert gguf_head.decoded_rows_total == V, f"Expected exact 1x vocab decode ({V} rows), got {gguf_head.decoded_rows_total}"
+    assert gguf_head.decode_row_calls == V // vocab_chunk and gguf_head.gather_row_calls == 1
+    print(f"  Verified single-decode Fwd+Bwd: decoded {gguf_head.decoded_rows_total}/{V} rows in {gguf_head.decode_row_calls} tiles + 1 gather!")
+
+    # 6. FakeGGUFOutputHead WITHOUT unsloth_gather_rows (exercises sync-free masked target_w path)
+    gguf_head_nogather = FakeGGUFOutputHead(H, V, bias=True, provide_gather=False, dtype=torch.float32, device=dev)
+    _check_head("FakeGGUFOutputHead (no-gather)", gguf_head_nogather, gguf_head_nogather._ref_weight, gguf_head_nogather.bias, torch.float32, tol_abs=1e-5)
+
+    # 7. Async REINFORCE-K via vocab-tiled FakeGGUFOutputHead
+    h_rk_ref = torch.randn(1, T, H, device=dev, dtype=torch.float32, requires_grad=True)
+    h_rk_vt = h_rk_ref.detach().clone().requires_grad_(True)
+    ids = torch.randint(0, V, (1, T), device=dev)
+    mask = torch.zeros(1, T, device=dev, dtype=torch.bool)
+    mask[:, 10:] = True
+    old_lp = torch.randn(1, T, device=dev) * 0.5 - 4.0
+    logits_r = gguf_head(h_rk_ref[:, :-1]).float()
+    tok_lp_r = F.log_softmax(logits_r, dim=-1).gather(-1, ids[:, 1:].unsqueeze(-1)).squeeze(-1)[mask[:, 1:]]
+    o_r = old_lp[:, 1:][mask[:, 1:]]
+    ratio_r = torch.exp(torch.clamp(tok_lp_r - o_r, -10.0, 10.0))
+    pg_r = -torch.minimum(ratio_r * 1.2, torch.clamp(ratio_r, 0.8, 1.2) * 1.2).mean()
+    kd_r = torch.clamp(o_r - tok_lp_r, -10.0, 10.0)
+    kl_r = (torch.exp(kd_r) - kd_r - 1.0).mean()
+    loss_rk_ref = pg_r + 0.02 * kl_r + 0.1 * (-tok_lp_r).mean()
+    loss_rk_ref.backward()
+
+    loss_rk_vt, _ = chunked_reinforce_k_loss(
+        h_rk_vt, gguf_head, ids, mask, old_lp, 1.2, kl_beta=0.02, clip_eps=0.2, sft_anchor_weight=0.1, vocab_chunk_size=vocab_chunk
+    )
+    loss_rk_vt.backward()
+    assert abs(float(loss_rk_ref.item()) - float(loss_rk_vt.item())) < 1e-5
+    assert float((h_rk_ref.grad - h_rk_vt.grad).abs().max().item()) < 1e-5
+    print("  PASS: Vocab-tiled online-softmax lm_head matches exact F.cross_entropy across all heads!\n")
+
+
+def test_sprint1_compute_dtype_lora_clip_conv_sdpa() -> None:
+    print("=== Test 8: Compute-Dtype LoRA, FP32StateAdamW, _foreach_norm Clip, Zero-Copy Conv1d & Causal SDPA ===")
+    torch.manual_seed(99)
+
+    # A. Compute-dtype LoRA placement (lora_fp32=False default vs lora_fp32=True)
+    m_bf16 = SyntheticMoEModel(n_layers=2, vocab=512, hidden=64, n_experts=4)
+    adapter_bf16 = GenericHFMoEAdapter(m_bf16)  # default lora_fp32=False
+    assert adapter_bf16.lora_fp32 is False
+    adapter_bf16.move_layer_to_device(m_bf16.model.layers[0], torch.device("cpu"), torch.bfloat16)
+    for p in m_bf16.model.layers[0].parameters():
+        if p.requires_grad:
+            assert p.dtype == torch.bfloat16, f"Expected compute-dtype bf16 LoRA param, got {p.dtype}"
+
+    adapter_fp32 = GenericHFMoEAdapter(m_bf16, lora_fp32=True)
+    adapter_fp32.move_layer_to_device(m_bf16.model.layers[1], torch.device("cpu"), torch.bfloat16)
+    for p in m_bf16.model.layers[1].parameters():
+        if p.requires_grad:
+            assert p.dtype == torch.float32, f"Expected fp32 LoRA param when lora_fp32=True, got {p.dtype}"
+
+    # B. FP32StateAdamW keeps optimizer states FP32 & matches torch.optim.AdamW on FP32 master copy!
+    p_fp32 = nn.Parameter(torch.randn(32, 32, dtype=torch.float32))
+    p_bf16 = nn.Parameter(p_fp32.detach().to(torch.bfloat16))
+    p_fp16 = nn.Parameter(p_fp32.detach().to(torch.float16))
+    p_ref_b = nn.Parameter(p_bf16.detach().float())
+    p_ref_f = nn.Parameter(p_fp16.detach().float())
+
+    opt_custom = build_optimizer([p_bf16, p_fp16], lr=5e-5, weight_decay=0.01, use_8bit=False)
+    assert isinstance(opt_custom, FP32StateAdamW), f"Expected FP32StateAdamW, got {type(opt_custom)}"
+    opt_ref = torch.optim.AdamW([p_ref_b, p_ref_f], lr=5e-5, weight_decay=0.01)
+
+    for _ in range(5):
+        g = torch.randn(32, 32, dtype=torch.float32) * 1e-3  # small grads that would underflow fp16 v_t!
+        p_bf16.grad = g.to(torch.bfloat16)
+        p_fp16.grad = g.to(torch.float16)
+        p_ref_b.grad = p_bf16.grad.float()
+        p_ref_f.grad = p_fp16.grad.float()
+        opt_custom.step()
+        opt_ref.step()
+
+    for p in (p_bf16, p_fp16):
+        st = opt_custom.state[p]
+        assert st["exp_avg"].dtype == torch.float32
+        assert st["exp_avg_sq"].dtype == torch.float32
+        assert st["master_param"].dtype == torch.float32
+    assert float((opt_custom.state[p_bf16]["master_param"] - p_ref_b).abs().max().item()) < 1e-6
+    assert float((opt_custom.state[p_fp16]["master_param"] - p_ref_f).abs().max().item()) < 1e-6
+
+    # C. Multi-device / mixed-dtype _foreach_norm gradient clipping parity vs naive FP32 loop
+    params_fast = [
+        nn.Parameter(torch.randn(32, 16, dtype=torch.bfloat16)),
+        nn.Parameter(torch.randn(16, 64, dtype=torch.float16)),
+        nn.Parameter(torch.randn(64, 32, dtype=torch.float32)),
+        nn.Parameter(torch.randn(8, 8, dtype=torch.float32)),  # grad=None edge case
+    ]
+    params_ref = [nn.Parameter(p.detach().clone()) for p in params_fast]
+    for pf, pr in zip(params_fast[:3], params_ref[:3]):
+        g = torch.randn_like(pf) * 2.5
+        pf.grad = g.clone()
+        pr.grad = g.clone()
+
+    gn_fast = clip_grad_norm_multi_device_(params_fast, max_norm=1.0)
+    # Naive reference
+    sq_ref = sum(float(p.grad.detach().float().pow(2).sum().item()) for p in params_ref if p.grad is not None)
+    gn_ref = sq_ref ** 0.5
+    clip_coef = 1.0 / (gn_ref + 1e-6)
+    for p in params_ref:
+        if p.grad is not None:
+            p.grad.mul_(clip_coef)
+    assert abs(gn_fast - gn_ref) < 1e-4, f"grad norm mismatch: {gn_fast} vs {gn_ref}"
+    for pf, pr in zip(params_fast[:3], params_ref[:3]):
+        # Compare against exact FP32-rounded reference (1 ULP of bf16 at ~0.05 is 2.4e-4; fp32 is < 1e-6)
+        tol = 5e-4 if pf.dtype == torch.bfloat16 else (1e-4 if pf.dtype == torch.float16 else 1e-6)
+        diff = float((pf.grad.float() - pr.grad.float()).abs().max().item())
+        cos = float(F.cosine_similarity(pf.grad.float().flatten(), pr.grad.float().flatten(), dim=0).item())
+        assert diff < tol and cos > 0.99999, f"grad clip mismatch ({pf.dtype}): diff={diff}, cos={cos}"
+
+    # D. Zero-copy causal_conv1d wrapper parity on channel-last view `[B, D, T]` (no `.contiguous()`)
+    x_btd = torch.randn(2, 32, 16, dtype=torch.float32, requires_grad=True)
+    x_bdt_view = x_btd.transpose(1, 2)  # exact strided view produced by modeling_qwen4_exp!
+    w_conv = nn.Parameter(torch.randn(16, 4, dtype=torch.float32))
+    b_conv = nn.Parameter(torch.randn(16, dtype=torch.float32))
+    y_wrap = _zero_copy_causal_conv1d_wrapper(x_bdt_view, w_conv, bias=b_conv, activation="silu")
+    y_ref = F.silu(F.conv1d(x_bdt_view, w_conv.unsqueeze(1), b_conv, padding=3, groups=16)[..., :32])
+    assert float((y_wrap - y_ref).abs().max().item()) < 1e-5
+
+    # E. Qwen4Exp causal SDPA fast path (`attention_mask=None`) exact parity vs 4D causal mask
+    try:
+        from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpTextConfig
+        from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpTextAttention
+        from transformers.masking_utils import create_causal_mask
+
+        assert install_causal_sdpa_fast_path() is True
+        cfg = Qwen4ExpTextConfig(
+            hidden_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            intermediate_size=128,
+            moe_intermediate_size=64,
+            shared_expert_intermediate_size=64,
+            num_experts=4,
+            num_experts_per_tok=2,
+            indexer_n_heads=2,
+            indexer_kv_heads=1,
+            indexer_head_dim=16,
+            indexer_budget=64,
+            indexer_compress_ratio=8,
+            layer_types=["linear_attention", "indexed_attention"],
+            _attn_implementation="sdpa",
+        )
+        attn = Qwen4ExpTextAttention(cfg, layer_idx=1).eval()
+        hs_fast = torch.randn(1, 24, 64, requires_grad=True)
+        hs_ref = hs_fast.detach().clone().requires_grad_(True)
+        cos = torch.ones(1, 24, 16)
+        sin = torch.zeros(1, 24, 16)
+        pos_ids = torch.arange(24).unsqueeze(0)
+        mask_4d = create_causal_mask(
+            config=cfg,
+            inputs_embeds=hs_ref,
+            attention_mask=None,
+            past_key_values=None,
+            position_ids=pos_ids,
+            allow_is_causal_skip=False,
+        )
+        out_fast, _ = attn(hs_fast, (cos, sin), attention_mask=None)
+        out_ref, _ = attn(hs_ref, (cos, sin), attention_mask=mask_4d)
+        diff_attn = float((out_fast - out_ref).abs().max().item())
+        assert diff_attn < 1e-5, f"Causal SDPA fast path mismatch: {diff_attn}"
+        out_fast.sum().backward()
+        out_ref.sum().backward()
+        diff_grad = float((hs_fast.grad - hs_ref.grad).abs().max().item())
+        assert diff_grad < 1e-5, f"Causal SDPA fast path grad mismatch: {diff_grad}"
+        print(f"  Causal SDPA fast path (mask=None vs 4D mask): out_diff={diff_attn:.2e}, grad_diff={diff_grad:.2e}")
+    except ImportError:
+        print("  (Skipped Qwen4ExpTextAttention check: qwen4_exp module not installed)")
+
+    print("  PASS: Compute-dtype LoRA, FP32StateAdamW, _foreach_norm clip, conv1d & causal SDPA verified!\n")
+
+
+def run_cpu_tests() -> None:
+    test_gguf_triton_backend_gating()
+    test_fake_gguf_int8_conversion_and_peft(device="cpu")
+    test_vocab_tiled_online_softmax_parity(device="cpu")
+    test_sprint1_compute_dtype_lora_clip_conv_sdpa()
+    print("ALL CPU UNIT TESTS PASSED!")
+
+
+def run_gpu_tests() -> None:
     test_reinforce_k_chunked_parity()
     test_3gpu_layer_major_streaming_parity()
     test_rpo_dpo_chunked_parity()
     test_int8_frozen_lora_multigpu_parity()
+    test_fake_gguf_int8_conversion_and_peft(device="cuda:0")
+    test_vocab_tiled_online_softmax_parity(device="cuda:0")
+    print("ALL GPU PARITY TESTS PASSED!")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--cpu-only", action="store_true", help="Run CPU-safe unit & parity tests only")
+    args = parser.parse_args()
+    run_cpu_tests()
+    if not args.cpu_only and torch.cuda.is_available():
+        run_gpu_tests()
     print("ALL PARITY TESTS PASSED!")

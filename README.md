@@ -27,7 +27,7 @@ Post-training a 35B–56B sparse Mixture-of-Experts (MoE) model on mixed consume
 - **Mixed-Architecture Per-Stage Precision (`ese_train/layer_major.py`)**: Runs Ampere+ (`cc >= 8.0`) stages in native `BF16` and Turing (`cc < 8.0`) stages in native `FP16` Tensor Cores with local stage gradient scaling (`128×`) and FP32 master LoRA weights — unlocking a **`14.5×` speedup** on Turing cards while preserving `>0.9999` cosine gradient parity.
 - **Double-Buffered Frozen-Expert-Only Ping-Pong Ring (`ese_train/streamer.py`)**: Keeps dense weights (`~38 MiB/layer`) and trainable LoRA permanently resident on-GPU while streaming *only* frozen 4-bit routed experts (`~416 MiB/layer`) from page-locked pinned host RAM on an async CUDA copy stream with GPU-side event fences (`O(2 × layer_exps)` streaming VRAM regardless of total expert count).
 - **Layer-Major Microbatch Amortization (`ese_train/layer_major.py`)**: Sweeps all `M = grad_accum` microbatches through each fetched layer before advancing, reducing PCIe weight traffic by **`M×`** (plus free `ring_slots`-layer cache hits at every forward→backward turnaround) while holding peak activation VRAM to **1 layer × 1 microbatch**.
-- **Chunked FP32 248K-Vocab Loss & Pure-Triton Short-Conv (`ese_train/loss.py`, `ese_train/fast_kernels.py`)**: Computes exact chunked (`C=128`) FP32 Cross-Entropy, pairwise chain-rule RPO-DPO, and `REINFORCE-K` losses across 248,320-token vocabularies in `<250 MiB` VRAM (zero `[B, T, V]` logit blowup), alongside `fla-core` pure-Triton `causal_conv1d` (`2.63×–2.94×` faster than reference PyTorch on both Ampere & Turing).
+- **Single-Decode Vocab-Tiled Online-Softmax `lm_head` & Zero-Copy Triton Kernels (`ese_train/loss.py`, `ese_train/fast_kernels.py`)**: Computes exact FP32 Cross-Entropy, pairwise RPO-DPO, and `REINFORCE-K` across 248,320-token vocabularies with **1× vocab decode total for Fwd+Bwd** (`6.82 s → 0.58 s`, **`11.8×` faster**, `<250 MiB` VRAM), alongside `UNSLOTH_GGUF_KERNELS=zoo` Triton GGUF ops, zero-copy channel-first Triton `causal_conv1d`, safe `is_causal=True` GQA SDPA, compute-dtype LoRA (`FP32StateAdamW`), and single-sync multi-GPU `_foreach_norm` gradient clipping.
 - **Zero-Quant-Drift `ESE` Rollout Bridge & GGUF LoRA Export (`ese_train/ese_rollout.py`, `ese_train/gguf_export.py`)**: Shares the **exact same single quantized GGUF** between `ESE v2.8.1` rollouts and `ESE-Train` packed `IQ4_XS`/`Q4_K` backprop, and exports native F16 GGUF LoRAs for instant hot-loading.
 
 ## Measured End-to-End Benchmarks (`Qwen4-35B-A3B`, 26 GiB Total VRAM, `$0` Cloud Cost)
@@ -38,10 +38,10 @@ Evaluated live on a heterogeneous consumer desktop (`RTX 3080 10G [Gen4 x16, 22.
 
 | Workload (40-Layer `Qwen4-35B` `UD-IQ4_XS`) | Context / Batch | Wall Time | Throughput | H2D Traffic / Step | Peak VRAM (`3060 Ti` / `2080S` / `3080`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Warm SFT Microbenchmark** | `T=1024`, `M=4` | — | `267.3` loss tok/s | `490 ms` (`3.4%`) | `6.43 / 6.90 / 7.03 GiB` |
-| **Async `REINFORCE-K` Microbenchmark** | `T=1024`, `M=4` | — | `262.3` loss tok/s | overlapped | `6.19 / 6.52 / 6.97 GiB` |
-| **`Alembic-v3` Clean Native-Jinja SFT (`40` steps)** | **`T=2048`**, `M=8` | **`~40 min`** | **`150–170` tok/s** | **`13.0 GiB`** (`32` fetches) | **`6.40 / 6.72 / 7.96 GiB`** (0 OOM) |
-| **`Alembic-v3` Clean RPO-DPO (`31` steps)** | **`T=2048`**, `M=8` | **`~28 min`** | **`95–130` tok/s** | **`13.0 GiB`** overlapped | **`6.40 / 6.72 / 7.96 GiB`** (0 OOM) |
+| **Sprint-1 Warm SFT (`T=2048, M=8`, `--int8-frozen` + `zoo` Triton)** | **`T=2048`, `M=8`** | **`47.70 s/step`** (`head=0.59s`) | **`332.7` tok/s** *(~2× vs v0.1!)* | **`11.38 GiB`** (`608 ms`) | **`6.85 / 7.27 / 6.53 GiB`** (0 OOM) |
+| **Sprint-1 Async `REINFORCE-K` (`T=2048, M=2`)** | **`T=2048`, `M=2`** | **`10.57 s/step`** | **`375.4` tok/s** *(+43% vs v0.1!)* | overlapped | **`6.10 / 6.83 / 6.16 GiB`** (0 OOM) |
+| **`Alembic-v3` Clean Native-Jinja SFT (`40` steps, v0.1 baseline)** | **`T=2048`**, `M=8` | **`~40 min`** | **`150–170` tok/s** | **`13.0 GiB`** (`32` fetches) | **`6.40 / 6.72 / 7.96 GiB`** (0 OOM) |
+| **`Alembic-v3` Clean RPO-DPO (`31` steps, v0.1 baseline)** | **`T=2048`**, `M=8` | **`~28 min`** | **`95–130` tok/s** | **`13.0 GiB`** overlapped | **`6.40 / 6.72 / 7.96 GiB`** (0 OOM) |
 
 ### Official Post-Training Gain (`Alembic-v2` → Local 3-GPU `Alembic-v3`, Verified on Blackwell G4)
 

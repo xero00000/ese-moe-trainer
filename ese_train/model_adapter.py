@@ -41,8 +41,9 @@ def _is_expert_param_name(name: str) -> bool:
 class BaseMoEAdapter(abc.ABC):
     """Abstract interface decoupling ESE-Train's streaming engine from specific model classes."""
 
-    def __init__(self, model: nn.Module) -> None:
+    def __init__(self, model: nn.Module, *, lora_fp32: bool = False) -> None:
         self.model = model
+        self.lora_fp32 = bool(lora_fp32)
 
     @abc.abstractmethod
     def get_decoder_layers(self) -> nn.ModuleList:
@@ -100,9 +101,16 @@ class BaseMoEAdapter(abc.ABC):
         compute_dtype: torch.dtype,
         *,
         skip_params: set[int] | None = None,
+        lora_fp32: bool | None = None,
     ) -> None:
-        """Move non-skipped layer parameters/buffers onto `device` while keeping LoRA params FP32."""
+        """Move non-skipped layer parameters/buffers onto `device`.
+
+        By default (`lora_fp32=False`), trainable LoRA weights stay in `compute_dtype`
+        (`bf16` on Ampere+, `fp16` on Turing) so PEFT adapters run natively on Tensor Cores
+        without per-layer FP32 input/output cast storms while optimizer states remain FP32.
+        """
         skip = skip_params or set()
+        keep_lora_fp32 = self.lora_fp32 if lora_fp32 is None else bool(lora_fp32)
         for mod_name, mod in layer.named_modules():
             # Skip mmap'd frozen tables (e.g., UnslothFrozenTableEmbedding) that live in host mmap!
             if "FrozenTable" in type(mod).__name__:
@@ -113,8 +121,12 @@ class BaseMoEAdapter(abc.ABC):
                 if p.data.numel() == 0:
                     continue
                 if p.requires_grad:
-                    # Keep trainable LoRA weights in FP32 master precision for rock-solid Ampere+Turing stability!
-                    p.data = p.data.to(device=device, dtype=torch.float32)
+                    if keep_lora_fp32:
+                        p.data = p.data.to(device=device, dtype=torch.float32)
+                    elif p.is_floating_point():
+                        p.data = p.data.to(device=device, dtype=compute_dtype)
+                    else:
+                        p.data = p.data.to(device=device)
                 elif p.dtype in (torch.float16, torch.bfloat16):
                     p.data = p.data.to(device=device, dtype=compute_dtype)
                 else:
@@ -180,8 +192,8 @@ class BaseMoEAdapter(abc.ABC):
 class GenericHFMoEAdapter(BaseMoEAdapter):
     """Generic adapter for standard Hugging Face causal MoE models (`model.layers`, `model.norm`, `lm_head`)."""
 
-    def __init__(self, model: nn.Module) -> None:
-        super().__init__(model)
+    def __init__(self, model: nn.Module, *, lora_fp32: bool = False) -> None:
+        super().__init__(model, lora_fp32=lora_fp32)
         # Unwrap PeftModel cleanly if present
         root = model
         if hasattr(root, "base_model") and hasattr(root.base_model, "model"):
@@ -253,8 +265,14 @@ class GenericHFMoEAdapter(BaseMoEAdapter):
 class Qwen4ExpGGUFAdapter(BaseMoEAdapter):
     """Exact adapter for `Qwen4ExpForCausalLM` (hyper-connections `hc_count=4`, PLE n-gram lookup, QSA + GDN)."""
 
-    def __init__(self, model: nn.Module) -> None:
-        super().__init__(model)
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        lora_fp32: bool = False,
+        enable_causal_sdpa_fast_path: bool = True,
+    ) -> None:
+        super().__init__(model, lora_fp32=lora_fp32)
         root = model
         if hasattr(root, "base_model") and hasattr(root.base_model, "model"):
             root = root.base_model.model
@@ -263,6 +281,15 @@ class Qwen4ExpGGUFAdapter(BaseMoEAdapter):
         self._root = root
         self._backbone = getattr(root, "model", root)
         self.config = self._backbone.config
+        if enable_causal_sdpa_fast_path:
+            from .fast_kernels import install_fla_fast_kernels
+
+            _fk = install_fla_fast_kernels(enable_fla_gdr=False)
+            self._causal_sdpa_fast_path = bool(_fk.get("causal_sdpa_fast_path", False))
+            self._fast_causal_conv1d = bool(_fk.get("causal_conv1d", False))
+        else:
+            self._causal_sdpa_fast_path = False
+            self._fast_causal_conv1d = False
 
     def get_decoder_layers(self) -> nn.ModuleList:
         return self._backbone.layers
@@ -301,13 +328,28 @@ class Qwen4ExpGGUFAdapter(BaseMoEAdapter):
         text_position_ids = position_ids[0]
         rope_position_ids = position_ids[1:]
 
+        seq_len = int(inputs_embeds.shape[1])
+        idx_budget = getattr(self.config, "indexer_budget", None)
+        idx_ratio = getattr(self.config, "indexer_compress_ratio", None) or 1
+        within_qsa_budget = (idx_budget is None) or (seq_len < int(idx_budget) + int(idx_ratio))
+        attn_impl = getattr(self.config, "_attn_implementation", "sdpa") or "sdpa"
+        # Enable causal SDPA fast-path (`is_causal=True`, avoiding 4D mask allocation & KV repeat)
+        # whenever the sequence fits within QSA budget and has standard causal masking (no custom 4D mask).
+        standard_mask = attention_mask is None or attention_mask.ndim == 2
+        allow_causal_skip = bool(
+            self._causal_sdpa_fast_path
+            and within_qsa_budget
+            and attn_impl != "eager"
+            and standard_mask
+        )
+
         mask_kwargs = {
             "config": self.config,
             "inputs_embeds": inputs_embeds,
             "attention_mask": attention_mask,
             "past_key_values": None,
             "position_ids": text_position_ids,
-            "allow_is_causal_skip": False,
+            "allow_is_causal_skip": allow_causal_skip,
         }
         indexed_mask = create_causal_mask(**mask_kwargs)
         conv_mask = create_recurrent_attention_mask(**mask_kwargs)
@@ -376,9 +418,13 @@ def load_gguf_packed_on_cpu(
     dtype: torch.dtype = torch.bfloat16,
     int8_frozen: bool = False,
 ) -> tuple[nn.Module, Any]:
-    """Load a packed GGUF MoE (e.g. Qwen4-35B-Alembic-v2 UD-IQ4_XS) cleanly on CPU (0 GiB VRAM peak)
-    and attach frozen-expert shared-backbone LoRA ready for ESE-Train 3-GPU asymmetric placement."""
+    """Load a packed GGUF MoE cleanly on CPU (0 GiB VRAM peak) and attach frozen-expert
+    shared-backbone LoRA ready for ESE-Train multi-GPU asymmetric placement."""
     from pathlib import Path
+    from .fast_kernels import ensure_gguf_triton_kernels, get_gguf_kernel_backend_status
+
+    ensure_gguf_triton_kernels()
+
     import unsloth  # noqa: F401 - registers Unsloth packed GGUF ops
     from unsloth.models.gguf_packed import (
         convert_gguf_packed_model,
@@ -405,23 +451,41 @@ def load_gguf_packed_on_cpu(
         )
         convert_gguf_packed_model(model, dtype=dtype)
 
+    get_gguf_kernel_backend_status(log=True)
+
     # Freeze every base weight (including all 256 routed experts & routers)
     for param in model.parameters():
         param.requires_grad_(False)
 
     patch_peft_for_gguf_packed_linears()
-    if adapter_checkpoint is not None:
-        model = PeftModel.from_pretrained(model, adapter_checkpoint, is_trainable=True)
-    else:
-        lora_cfg = LoraConfig(
-            r=lora_r,
-            lora_alpha=lora_alpha,
-            lora_dropout=0.0,
-            bias="none",
-            target_modules=target_modules,
-            task_type="CAUSAL_LM",
-        )
-        model = get_peft_model(model, lora_cfg)
+    # PEFT's _replace_module reads `child.weight.device` for every adapter submodule (~1,800x).
+    # On UnslothGGUFLinear, `.weight` is a property that dequantizes the full packed matrix on CPU!
+    # Temporarily serve a 2-byte strided view with exact (shape, dtype, device) during PEFT injection.
+    from unsloth.models.gguf_packed import UnslothGGUFLinear
+
+    orig_weight_prop = UnslothGGUFLinear.weight
+
+    @property
+    def _fast_peft_weight_meta(self):
+        dev = self._parameters["weight_packed"].device
+        return torch.empty((1,), dtype=self.compute_dtype, device=dev).expand(self.shape)
+
+    UnslothGGUFLinear.weight = _fast_peft_weight_meta
+    try:
+        if adapter_checkpoint is not None:
+            model = PeftModel.from_pretrained(model, adapter_checkpoint, is_trainable=True)
+        else:
+            lora_cfg = LoraConfig(
+                r=lora_r,
+                lora_alpha=lora_alpha,
+                lora_dropout=0.0,
+                bias="none",
+                target_modules=target_modules,
+                task_type="CAUSAL_LM",
+            )
+            model = get_peft_model(model, lora_cfg)
+    finally:
+        UnslothGGUFLinear.weight = orig_weight_prop
 
     if int8_frozen:
         from .int8_ops import convert_frozen_linears_to_int8

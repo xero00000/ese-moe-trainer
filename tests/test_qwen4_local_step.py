@@ -42,6 +42,9 @@ def main() -> None:
     parser.add_argument("--steps", type=int, default=2)
     parser.add_argument("--lora-r", type=int, default=64)
     parser.add_argument("--force-stream", action="store_true")
+    parser.add_argument("--int8-frozen", action="store_true", help="Convert frozen dense linear layers to native INT8 Tensor Core ops")
+    parser.add_argument("--lora-fp32", action="store_true", help="Keep LoRA adapter weights in FP32 instead of compute dtype")
+    parser.add_argument("--vram-reserve", type=float, default=None, help="Per-GPU VRAM reserve in GiB (auto-scales with seq_len)")
     args = parser.parse_args()
 
     print("=== 1. Probing 3-GPU Rig ===")
@@ -50,12 +53,17 @@ def main() -> None:
 
     print(f"\n=== 2. Loading Qwen4-35B GGUF cleanly on CPU (0 GiB VRAM peak): {args.gguf} ===")
     t0 = time.perf_counter()
-    model, tokenizer = load_gguf_packed_on_cpu(args.gguf, lora_r=args.lora_r, lora_alpha=args.lora_r * 2)
+    model, tokenizer = load_gguf_packed_on_cpu(
+        args.gguf,
+        lora_r=args.lora_r,
+        lora_alpha=args.lora_r * 2,
+        int8_frozen=args.int8_frozen,
+    )
     t_load = time.perf_counter() - t0
     trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     print(f"  Loaded & attached rank-{args.lora_r} LoRA in {t_load:.1f}s | trainable params = {trainable/1e6:.2f}M (expert_tensors=0)")
 
-    adapter = Qwen4ExpGGUFAdapter(model)
+    adapter = Qwen4ExpGGUFAdapter(model, lora_fp32=args.lora_fp32)
     infos, emb_b, head_b = adapter.inspect_sizes()
     tot_dense = sum(x.dense_bytes for x in infos) / 1024**3
     tot_exp = sum(x.frozen_expert_bytes for x in infos) / 1024**3
@@ -66,13 +74,14 @@ def main() -> None:
         f"embed={emb_b/1024**3:.2f} GiB | head={head_b/1024**3:.2f} GiB"
     )
 
+    vram_reserve_gib = args.vram_reserve if args.vram_reserve is not None else (2.25 if args.seq_len >= 2048 else 1.65)
     plan = plan_placement(
         rig,
         infos,
         embed_bytes=emb_b,
         head_bytes=head_b,
-        vram_reserve_bytes=int(1.65 * 1024**3),
-        head_vram_reserve_bytes=int(2.40 * 1024**3),
+        vram_reserve_bytes=int(vram_reserve_gib * 1024**3),
+        head_vram_reserve_bytes=int(max(2.40, vram_reserve_gib + 0.50) * 1024**3),
         ring_slots=2,
         force_stream_on_fast_gpu=args.force_stream,
     )

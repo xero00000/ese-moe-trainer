@@ -17,9 +17,64 @@ from typing import Any, Callable, Sequence
 import torch
 import torch.nn as nn
 
+from .fast_kernels import ensure_gguf_triton_kernels, get_gguf_kernel_backend_status
 from .model_adapter import BaseMoEAdapter, PreparedMicrobatch
 from .planner import PlacementPlan, StagePlan
 from .streamer import FrozenExpertStreamer
+
+
+def clip_grad_norm_multi_device_(
+    params: Sequence[nn.Parameter],
+    max_norm: float,
+) -> float:
+    """Compute exact global FP32 L2 grad norm across heterogeneous GPUs and clip in-place.
+
+    Uses fused `torch._foreach_norm(..., dtype=torch.float32)` and `torch._foreach_mul_` grouped
+    per `(device, dtype)` so each GPU executes 1 fused norm launch + 1 scalar sync instead of
+    hundreds of per-parameter `.item()` blocking synchronizations.
+    """
+    groups: dict[tuple[torch.device, torch.dtype], list[torch.Tensor]] = {}
+    for p in params:
+        if p.grad is None:
+            continue
+        g = p.grad.detach()
+        groups.setdefault((g.device, g.dtype), []).append(g)
+    if not groups:
+        return 0.0
+
+    # Launch fused per-device norm kernels asynchronously across all GPUs first
+    per_device_sq: dict[torch.device, list[torch.Tensor]] = {}
+    for (dev, _dt), grads in groups.items():
+        if dev.type == "cuda":
+            with torch.cuda.device(dev):
+                norms = torch._foreach_norm(grads, 2.0, dtype=torch.float32)
+                sq = torch.stack(norms).pow(2).sum()
+        else:
+            norms = torch._foreach_norm(grads, 2.0, dtype=torch.float32)
+            sq = torch.stack(norms).pow(2).sum()
+        per_device_sq.setdefault(dev, []).append(sq)
+
+    # Reduce to 1 scalar per device on-device before a single host sync per device
+    dev_scalars: list[torch.Tensor] = []
+    for dev, sq_list in per_device_sq.items():
+        if len(sq_list) == 1:
+            dev_scalars.append(sq_list[0])
+        elif dev.type == "cuda":
+            with torch.cuda.device(dev):
+                dev_scalars.append(torch.stack(sq_list).sum())
+        else:
+            dev_scalars.append(torch.stack(sq_list).sum())
+
+    total_norm = sum(float(s.item()) for s in dev_scalars) ** 0.5
+    if max_norm > 0.0 and total_norm > max_norm:
+        clip_coef = float(max_norm / (total_norm + 1e-6))
+        for (dev, _dt), grads in groups.items():
+            if dev.type == "cuda":
+                with torch.cuda.device(dev):
+                    torch._foreach_mul_(grads, clip_coef)
+            else:
+                torch._foreach_mul_(grads, clip_coef)
+    return float(total_norm)
 
 
 @dataclass
@@ -82,6 +137,9 @@ class LayerMajorEngine:
         self.streamers: dict[int, FrozenExpertStreamer] = {}
         self._layer_to_stage: dict[int, StagePlan] = {}
         self._placed = False
+        ensure_gguf_triton_kernels()
+        if any(hasattr(m, "weight_packed") for m in adapter.model.modules()):
+            get_gguf_kernel_backend_status(log=True)
         self._install_placement()
 
     def _install_placement(self) -> None:
@@ -162,18 +220,7 @@ class LayerMajorEngine:
 
     def clip_grad_norm_(self, max_norm: float) -> float:
         """Compute exact global L2 grad norm across heterogeneous GPUs and clip in-place."""
-        params = [p for p in self.trainable_parameters() if p.grad is not None]
-        if not params:
-            return 0.0
-        sq_norms = []
-        for p in params:
-            sq_norms.append(float(p.grad.detach().float().pow(2).sum().item()))
-        total_norm = sum(sq_norms) ** 0.5
-        if max_norm > 0.0 and total_norm > max_norm:
-            clip_coef = max_norm / (total_norm + 1e-6)
-            for p in params:
-                p.grad.mul_(clip_coef)
-        return float(total_norm)
+        return clip_grad_norm_multi_device_(self.trainable_parameters(), max_norm)
 
     def forward_backward_step(
         self,
@@ -390,9 +437,10 @@ class LayerMajorEngine:
                 if use_local_scale and layer_train_params:
                     for p, pg in zip(layer_train_params, prev_grads):
                         if p.grad is not None:
-                            p.grad.div_(gscale)
+                            g_unscaled = p.grad.detach().float() / gscale
                             if pg is not None:
-                                p.grad.add_(pg)
+                                g_unscaled.add_(pg.detach().float())
+                            p.grad.copy_(g_unscaled.to(p.grad.dtype))
                         elif pg is not None:
                             p.grad = pg
                     del prev_grads
@@ -451,6 +499,7 @@ class LayerMajorEngine:
         microbatches: Sequence[dict[str, Any]],
         *,
         chunk_size: int = 256,
+        vocab_chunk_size: int = 16384,
     ) -> list[tuple[float, int]]:
         """Run one no-grad Layer-Major forward sweep over `microbatches` (`input_ids`, `labels`)
         to obtain exact reference FP32 sequence log-probabilities on the exact same 3-GPU engine."""
@@ -506,7 +555,11 @@ class LayerMajorEngine:
                 with torch.amp.autocast("cuda", dtype=head_dt):
                     normed = self.adapter.apply_final_norm(hm)
                     lp, ntok = chunked_sequence_logprob(
-                        normed, lm_head, microbatches[m]["labels"], chunk_size=chunk_size
+                        normed,
+                        lm_head,
+                        microbatches[m]["labels"],
+                        chunk_size=chunk_size,
+                        vocab_chunk_size=vocab_chunk_size,
                     )
                 out.append((float(lp.item()), int(ntok)))
                 del hm, normed, lp
