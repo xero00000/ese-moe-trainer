@@ -35,7 +35,15 @@ from .ckpt_compress import (
     compress_activation,
     decompress_activation,
 )
-from .fast_kernels import ensure_gguf_triton_kernels, get_gguf_kernel_backend_status
+from .fast_kernels import (
+    clear_moe_stash_mode,
+    ensure_gguf_triton_kernels,
+    get_gguf_kernel_backend_status,
+    get_moe_stash_stats,
+    install_fast_gguf_grouped_mm,
+    install_fused_frozen_moe_recompute_skip,
+    set_moe_stash_mode,
+)
 from .model_adapter import BaseMoEAdapter, PreparedMicrobatch
 from .planner import PlacementPlan, StagePlan
 from .streamer import FrozenExpertStreamer
@@ -249,11 +257,12 @@ class LayerMajorEngine:
         *,
         offload_checkpoints_on_fast_gpu: bool = True,
         keep_checkpoints_on_slow_gpus: bool = True,
-        slow_gpu_ckpt_budget_bytes: int = 640 * (1024**2),
+        slow_gpu_ckpt_budget_bytes: int = 512 * (1024**2),
         ckpt_compression: CkptPolicy = "auto",
         fwd_batch_size: int = 2,
         bwd_batch_size: int = 2,
         pipeline_waves: int = 4,
+        stash_frozen_moe_outputs: bool = True,
         fp16_stage_grad_scale: float = 128.0,
         clamp_fp16_hidden: float = 65000.0,
     ) -> None:
@@ -267,6 +276,7 @@ class LayerMajorEngine:
         self.fwd_batch_size = max(1, int(fwd_batch_size))
         self.bwd_batch_size = max(1, int(bwd_batch_size))
         self.pipeline_waves = max(1, int(pipeline_waves))
+        self.stash_frozen_moe_outputs = bool(stash_frozen_moe_outputs)
         self.fp16_stage_grad_scale = float(fp16_stage_grad_scale)
         self.clamp_fp16_hidden = float(clamp_fp16_hidden)
         self._stage_ckpt_bytes_used: dict[int, int] = {}
@@ -276,6 +286,9 @@ class LayerMajorEngine:
         self._layer_to_stage: dict[int, StagePlan] = {}
         self._placed = False
         ensure_gguf_triton_kernels()
+        install_fast_gguf_grouped_mm()
+        if self.stash_frozen_moe_outputs:
+            install_fused_frozen_moe_recompute_skip()
         if any(hasattr(m, "weight_packed") for m in adapter.model.modules()):
             get_gguf_kernel_backend_status(log=True)
         self._install_placement()
@@ -287,7 +300,13 @@ class LayerMajorEngine:
 
         embed_dev = torch.device(f"cuda:{self.plan.embed_device_index}")
         embed_dtype = self.plan.stages[0].compute_dtype
+        embed_tbl = self.adapter.get_embed_table_module() if self.plan.embed_on_cpu else None
         for mod in self.adapter.get_embed_modules():
+            if embed_tbl is not None and mod is embed_tbl:
+                # Keep frozen large embedding table on CPU host RAM (0 GiB VRAM on Stage 0!)
+                if any(p.is_cuda for p in mod.parameters()):
+                    mod.to("cpu")
+                continue
             self.adapter.move_layer_to_device(mod, embed_dev, embed_dtype)
 
         head_dev = torch.device(f"cuda:{self.plan.head_device_index}")
@@ -341,10 +360,17 @@ class LayerMajorEngine:
             return self.offload_checkpoints_on_fast_gpu
         return not self.keep_checkpoints_on_slow_gpus
 
-    def _choose_slow_ckpt_fmt(self, sample_nbytes: int, expected_live_ckpts: int) -> CkptFormat:
+    def _stage_ckpt_budget_bytes(self, stage: StagePlan) -> int:
+        g = self.plan.rig.gpu(stage.device_index)
+        slack = max(0, g.free_vram_bytes - stage.estimated_vram_bytes)
+        # Keep >= 2.25 GiB headroom for stacked backward recompute + chunked MoE scratch on tight 8 GiB cards
+        safe_cap = max(128 * (1024**2), slack - int(2.25 * (1024**3)))
+        return min(self.slow_gpu_ckpt_budget_bytes, safe_cap)
+
+    def _choose_slow_ckpt_fmt(self, stage: StagePlan, sample_nbytes: int, expected_live_ckpts: int) -> CkptFormat:
         if self.ckpt_compression != "auto":
             return self.ckpt_compression
-        budget = self.slow_gpu_ckpt_budget_bytes
+        budget = self._stage_ckpt_budget_bytes(stage)
         n = max(1, int(expected_live_ckpts))
         if sample_nbytes * n <= budget:
             return "raw"
@@ -365,17 +391,18 @@ class LayerMajorEngine:
         if self._should_offload_ckpt(stage):
             return pool.save_async(x)
 
+        budget = self._stage_ckpt_budget_bytes(stage)
         if slow_fmt == "raw":
             nbytes = x.numel() * x.element_size()
             used = self._stage_ckpt_bytes_used.get(stage.device_index, 0)
-            if used + nbytes <= self.slow_gpu_ckpt_budget_bytes:
+            if used + nbytes <= budget:
                 self._stage_ckpt_bytes_used[stage.device_index] = used + nbytes
                 return x.detach()
             return pool.save_async(x)
 
         comp = compress_activation(x, fmt=slow_fmt)
         used = self._stage_ckpt_bytes_used.get(stage.device_index, 0)
-        if used + comp.nbytes <= self.slow_gpu_ckpt_budget_bytes:
+        if used + comp.nbytes <= budget:
             self._stage_ckpt_bytes_used[stage.device_index] = used + comp.nbytes
             return comp
         del comp
@@ -424,7 +451,7 @@ class LayerMajorEngine:
         *,
         save_checkpoints: bool,
         expected_live_waves: int = 1,
-    ) -> tuple[list[torch.Tensor], list[dict[str, Any]], dict[int, list[Any]], str]:
+    ) -> tuple[list[torch.Tensor], list[dict[str, Any]], tuple[dict[int, list[Any]], dict[int, list[Any]]], str]:
         """Run one forward sweep of `stage` over `h_list` with microbatch stacking & tiered ckpts."""
         dev = stage.device
         dt = stage.compute_dtype
@@ -447,11 +474,14 @@ class LayerMajorEngine:
                     ckpt_fmt_label = "pinned_async"
                 else:
                     sample_b = h_cur[0].numel() * h_cur[0].element_size() if h_cur else 0
+                    if self.stash_frozen_moe_outputs:
+                        sample_b = int(sample_b * 1.25)
                     expected_ckpts = len(stage.layer_indices) * n_mbs * max(1, expected_live_waves)
-                    slow_fmt = self._choose_slow_ckpt_fmt(sample_b, expected_ckpts)
+                    slow_fmt = self._choose_slow_ckpt_fmt(stage, sample_b, expected_ckpts)
                     ckpt_fmt_label = slow_fmt
 
             saved_inputs: dict[int, list[Any]] = {}
+            saved_moe: dict[int, list[Any]] = {}
             gpu_gib = self.plan.rig.gpu(stage.device_index).total_vram_bytes / float(1024**3)
             seq_len = int(h_cur[0].shape[1]) if (h_cur and h_cur[0].ndim >= 2) else 1
             eff_fwd_bs = self.fwd_batch_size
@@ -459,6 +489,7 @@ class LayerMajorEngine:
                 eff_fwd_bs = min(eff_fwd_bs, max(1, 4096 // seq_len))
             groups = _group_microbatch_indices(h_cur, st_kwargs, eff_fwd_bs)
             stacked_kwargs = [_stack_kwargs([st_kwargs[m] for m in grp]) for grp in groups]
+            do_stash_moe = bool(save_checkpoints and self.stash_frozen_moe_outputs)
 
             for pos, l_idx in enumerate(stage.layer_indices):
                 layer = self.layers[l_idx]
@@ -474,44 +505,69 @@ class LayerMajorEngine:
                         self._save_ckpt(h_cur[m], stage, slow_fmt=slow_fmt) for m in range(n_mbs)
                     ]
 
+                layer_moe_ckpts: list[Any] | None = [None] * n_mbs if do_stash_moe else None
+                any_moe_stashed = False
+
                 with torch.amp.autocast("cuda", dtype=dt):
                     for grp, kw_cat in zip(groups, stacked_kwargs):
-                        if len(grp) == 1:
-                            m = grp[0]
-                            out_m = self.adapter.forward_layer(layer, l_idx, h_cur[m], kw_cat)
-                            if dt == torch.float16:
-                                out_m = torch.clamp(out_m, -self.clamp_fp16_hidden, self.clamp_fp16_hidden)
-                            h_cur[m] = out_m
-                        else:
-                            sizes = [h_cur[m].shape[0] for m in grp]
-                            h_cat = torch.cat([h_cur[m] for m in grp], dim=0)
-                            out_cat = self.adapter.forward_layer(layer, l_idx, h_cat, kw_cat)
-                            if dt == torch.float16:
-                                out_cat = torch.clamp(
-                                    out_cat, -self.clamp_fp16_hidden, self.clamp_fp16_hidden
-                                )
-                            outs = out_cat.split(sizes, dim=0)
-                            for m, o_m in zip(grp, outs):
-                                h_cur[m] = o_m
-                            del h_cat, out_cat
+                        moe_sink: list[torch.Tensor] | None = [] if do_stash_moe else None
+                        if do_stash_moe:
+                            set_moe_stash_mode("record", sink=moe_sink)
+                        try:
+                            if len(grp) == 1:
+                                m = grp[0]
+                                b_sz, t_sz = int(h_cur[m].shape[0]), int(h_cur[m].shape[1])
+                                out_m = self.adapter.forward_layer(layer, l_idx, h_cur[m], kw_cat)
+                                if dt == torch.float16:
+                                    out_m = torch.clamp(out_m, -self.clamp_fp16_hidden, self.clamp_fp16_hidden)
+                                h_cur[m] = out_m
+                                if moe_sink and len(moe_sink) == 1 and layer_moe_ckpts is not None:
+                                    mo = moe_sink[0].reshape(b_sz, t_sz, -1)
+                                    layer_moe_ckpts[m] = self._save_ckpt(mo, stage, slow_fmt=slow_fmt)
+                                    any_moe_stashed = True
+                            else:
+                                sizes = [int(h_cur[m].shape[0]) for m in grp]
+                                t_sz = int(h_cur[grp[0]].shape[1])
+                                h_cat = torch.cat([h_cur[m] for m in grp], dim=0)
+                                out_cat = self.adapter.forward_layer(layer, l_idx, h_cat, kw_cat)
+                                if dt == torch.float16:
+                                    out_cat = torch.clamp(
+                                        out_cat, -self.clamp_fp16_hidden, self.clamp_fp16_hidden
+                                    )
+                                outs = out_cat.split(sizes, dim=0)
+                                for m, o_m in zip(grp, outs):
+                                    h_cur[m] = o_m
+                                if moe_sink and len(moe_sink) == 1 and layer_moe_ckpts is not None:
+                                    mo_parts = moe_sink[0].reshape(sum(sizes), t_sz, -1).split(sizes, dim=0)
+                                    for m, mp in zip(grp, mo_parts):
+                                        layer_moe_ckpts[m] = self._save_ckpt(mp, stage, slow_fmt=slow_fmt)
+                                    any_moe_stashed = True
+                                del h_cat, out_cat
+                        finally:
+                            if do_stash_moe:
+                                clear_moe_stash_mode()
+
+                if any_moe_stashed and layer_moe_ckpts is not None:
+                    saved_moe[l_idx] = layer_moe_ckpts
 
                 if is_streamed:
                     streamer.release(l_idx)
 
-        return h_cur, st_kwargs, saved_inputs, ckpt_fmt_label
+        return h_cur, st_kwargs, (saved_inputs, saved_moe), ckpt_fmt_label
 
     def _run_stage_backward(
         self,
         stage: StagePlan,
         grad_h_list: list[torch.Tensor],
         st_kwargs: list[dict[str, Any]],
-        saved_inputs: dict[int, list[Any]],
+        saved_bundle: tuple[dict[int, list[Any]], dict[int, list[Any]]],
     ) -> list[torch.Tensor]:
         """Run one reverse recompute backward sweep of `stage` with lookahead prefetch & stacking."""
         dev = stage.device
         dt = stage.compute_dtype
         streamer = self.streamers.get(stage.device_index)
         n_mbs = len(grad_h_list)
+        saved_inputs, saved_moe = saved_bundle
 
         with torch.cuda.device(dev):
             cur_grads = [g.to(device=dev, dtype=dt, non_blocking=False) for g in grad_h_list]
@@ -524,6 +580,8 @@ class LayerMajorEngine:
                 last_l = stage.layer_indices[-1]
                 if last_l in saved_inputs:
                     self._prefetch_ckpt_list(stage, saved_inputs[last_l])
+                if last_l in saved_moe:
+                    self._prefetch_ckpt_list(stage, saved_moe[last_l])
 
             use_local_scale = (dt == torch.float16) and (self.fp16_stage_grad_scale > 1.0)
             gscale = self.fp16_stage_grad_scale if use_local_scale else 1.0
@@ -533,8 +591,7 @@ class LayerMajorEngine:
             slack_gib = (gpu_prof.free_vram_bytes - stage.estimated_vram_bytes) / float(1024**3)
             seq_len = int(cur_grads[0].shape[1]) if (cur_grads and cur_grads[0].ndim >= 2) else 1
             eff_bwd_bs = self.bwd_batch_size
-            # Cap backward stacking to 2048 tokens only when a <9 GiB GPU has <3.2 GiB headroom
-            # (pre-Ampere GDN + MoE backward uses ~2.5 GiB at B=2, T=2048; Ampere/high-slack fits B=2!).
+            # Cap backward stacking to 2048 tokens on tight <9 GiB GPUs (e.g. Turing GDN / 8 GiB bwd spike).
             if gpu_gib < 9.0 and slack_gib < 3.2 and seq_len > 0:
                 if gpu_prof.cc_major < 8 or slack_gib < 2.6:
                     eff_bwd_bs = min(eff_bwd_bs, max(1, 2048 // seq_len))
@@ -557,8 +614,11 @@ class LayerMajorEngine:
                     prev_l = stage.layer_indices[pos - 1]
                     if prev_l in saved_inputs:
                         self._prefetch_ckpt_list(stage, saved_inputs[prev_l])
+                    if prev_l in saved_moe:
+                        self._prefetch_ckpt_list(stage, saved_moe[prev_l])
 
                 ckpts = saved_inputs.pop(l_idx)
+                moe_ckpts = saved_moe.pop(l_idx, None)
 
                 layer_train_params = [p for p in layer.parameters() if p.requires_grad]
                 prev_grads = None
@@ -571,6 +631,19 @@ class LayerMajorEngine:
 
                 next_grad_h: list[torch.Tensor | None] = [None] * n_mbs
                 for grp, kw_cat in zip(groups, stacked_kwargs):
+                    stashed_moe: torch.Tensor | None = None
+                    if moe_ckpts is not None and all(moe_ckpts[m] is not None for m in grp):
+                        m_parts = []
+                        for m in grp:
+                            m_parts.append(self._load_and_release_ckpt(stage, moe_ckpts[m], dt))
+                            moe_ckpts[m] = None
+                        stashed_moe = (
+                            m_parts[0].reshape(-1, m_parts[0].shape[-1])
+                            if len(m_parts) == 1
+                            else torch.cat(m_parts, dim=0).reshape(-1, m_parts[0].shape[-1])
+                        )
+                        del m_parts
+
                     if len(grp) == 1:
                         m = grp[0]
                         xm = (
@@ -579,10 +652,17 @@ class LayerMajorEngine:
                             .requires_grad_(True)
                         )
                         ckpts[m] = None
-                        with torch.amp.autocast("cuda", dtype=dt):
-                            ym = self.adapter.forward_layer(layer, l_idx, xm, kw_cat)
-                            if dt == torch.float16:
-                                ym = torch.clamp(ym, -self.clamp_fp16_hidden, self.clamp_fp16_hidden)
+                        if stashed_moe is not None:
+                            set_moe_stash_mode("replay", stashed_out=stashed_moe)
+                        try:
+                            with torch.amp.autocast("cuda", dtype=dt):
+                                ym = self.adapter.forward_layer(layer, l_idx, xm, kw_cat)
+                                if dt == torch.float16:
+                                    ym = torch.clamp(ym, -self.clamp_fp16_hidden, self.clamp_fp16_hidden)
+                        finally:
+                            if stashed_moe is not None:
+                                clear_moe_stash_mode()
+                                del stashed_moe
                         dy = cur_grads[m]
                         if use_local_scale:
                             dy = (dy.float() * gscale).to(ym.dtype)
@@ -603,10 +683,17 @@ class LayerMajorEngine:
                         sizes = [xp.shape[0] for xp in x_parts]
                         xm = torch.cat(x_parts, dim=0).detach().requires_grad_(True)
                         del x_parts
-                        with torch.amp.autocast("cuda", dtype=dt):
-                            ym = self.adapter.forward_layer(layer, l_idx, xm, kw_cat)
-                            if dt == torch.float16:
-                                ym = torch.clamp(ym, -self.clamp_fp16_hidden, self.clamp_fp16_hidden)
+                        if stashed_moe is not None:
+                            set_moe_stash_mode("replay", stashed_out=stashed_moe)
+                        try:
+                            with torch.amp.autocast("cuda", dtype=dt):
+                                ym = self.adapter.forward_layer(layer, l_idx, xm, kw_cat)
+                                if dt == torch.float16:
+                                    ym = torch.clamp(ym, -self.clamp_fp16_hidden, self.clamp_fp16_hidden)
+                        finally:
+                            if stashed_moe is not None:
+                                clear_moe_stash_mode()
+                                del stashed_moe
                         dy = torch.cat([cur_grads[m] for m in grp], dim=0)
                         if use_local_scale:
                             dy = (dy.float() * gscale).to(ym.dtype)
@@ -620,6 +707,12 @@ class LayerMajorEngine:
                         for m, g_part in zip(grp, gx_all.split(sizes, dim=0)):
                             next_grad_h[m] = g_part
                         del xm, ym, dy, gx_all
+
+                if moe_ckpts is not None:
+                    for mc in moe_ckpts:
+                        if mc is not None:
+                            self._discard_ckpt(stage, mc)
+                    del moe_ckpts
 
                 if use_local_scale and layer_train_params:
                     assert prev_grads is not None
@@ -794,7 +887,7 @@ class LayerMajorEngine:
             stage = self.plan.stages[s_idx]
             dev = stage.device
             max_inflight = max(1, S - s_idx)
-            saved_by_wave: dict[int, tuple[list[dict[str, Any]], dict[int, list[Any]]]] = {}
+            saved_by_wave: dict[int, tuple[list[dict[str, Any]], tuple[dict[int, list[Any]], dict[int, list[Any]]]]] = {}
             fwd_done = 0
             bwd_done = 0
 
@@ -868,8 +961,12 @@ class LayerMajorEngine:
                             head_streamer = self.streamers.get(stage.device_index)
                             if head_streamer is not None and stage.streamed_expert_layers:
                                 head_streamer.prefetch(stage.streamed_expert_layers[-1])
-                            if stage.layer_indices and stage.layer_indices[-1] in saved_w:
-                                self._prefetch_ckpt_list(stage, saved_w[stage.layer_indices[-1]])
+                            if stage.layer_indices:
+                                last_l = stage.layer_indices[-1]
+                                if last_l in saved_w[0]:
+                                    self._prefetch_ckpt_list(stage, saved_w[0][last_l])
+                                if last_l in saved_w[1]:
+                                    self._prefetch_ckpt_list(stage, saved_w[1][last_l])
 
                             th0 = time.perf_counter()
                             if not head_on_last:
@@ -928,11 +1025,12 @@ class LayerMajorEngine:
                 _signal_abort(exc)
             finally:
                 # Return any undisposed pinned handles if aborted mid-step
-                for _st_kw, sw in saved_by_wave.values():
-                    for ck_list in sw.values():
-                        for ck in ck_list:
-                            if ck is not None:
-                                self._discard_ckpt(stage, ck)
+                for _st_kw, sw_bundle in saved_by_wave.values():
+                    for sw_map in sw_bundle:
+                        for ck_list in sw_map.values():
+                            for ck in ck_list:
+                                if ck is not None:
+                                    self._discard_ckpt(stage, ck)
                 saved_by_wave.clear()
 
         t_pipe0 = time.perf_counter()
@@ -989,6 +1087,10 @@ class LayerMajorEngine:
             [list[torch.Tensor], nn.Module, Sequence[dict[str, Any]], Callable[[torch.Tensor], torch.Tensor], torch.device, torch.dtype],
             tuple[list[torch.Tensor], float, int, dict[str, Any]],
         ] | None = None,
+        wave_head_fn: Callable[
+            [list[torch.Tensor], nn.Module, Sequence[dict[str, Any]], Callable[[torch.Tensor], torch.Tensor], torch.device, torch.dtype],
+            tuple[list[torch.Tensor], float, int, dict[str, Any]],
+        ] | None = None,
         max_grad_norm: float = 1.0,
         zero_grad: bool = True,
     ) -> StepMetrics:
@@ -1004,6 +1106,7 @@ class LayerMajorEngine:
             raise ValueError("microbatches must be non-empty.")
 
         t_step0 = time.perf_counter()
+        moe_stats_before = get_moe_stash_stats()
         for g in self.plan.rig.gpus:
             torch.cuda.reset_peak_memory_stats(g.device)
         for st in self.streamers.values():
@@ -1016,11 +1119,12 @@ class LayerMajorEngine:
                 p.grad = None
 
         self._stage_ckpt_bytes_used.clear()
+        head_wave_cb = pairwise_head_fn if pairwise_head_fn is not None else wave_head_fn
         wave_slices = _partition_waves(M, self.pipeline_waves, pairwise=(pairwise_head_fn is not None))
 
         if len(wave_slices) > 1 and len(self.plan.stages) > 1:
             loss_sum, total_tokens, fwd_s, head_s, bwd_s, extra_agg = self._forward_backward_pipelined(
-                microbatches, wave_slices, loss_fn, pairwise_head_fn
+                microbatches, wave_slices, loss_fn, head_wave_cb
             )
         else:
             # =====================================================================
@@ -1038,7 +1142,7 @@ class LayerMajorEngine:
                     h_list.append(prep.hidden_states)
                     base_kwargs_list.append(prep.layer_kwargs)
 
-            saved_inputs_by_stage: dict[int, dict[int, list[Any]]] = {}
+            saved_inputs_by_stage: dict[int, tuple[dict[int, list[Any]], dict[int, list[Any]]]] = {}
             stage_kwargs_cache: dict[int, list[dict[str, Any]]] = {}
             ckpt_formats: dict[int, str] = {}
 
@@ -1071,11 +1175,15 @@ class LayerMajorEngine:
             if head_streamer is not None and head_stage.streamed_expert_layers:
                 head_streamer.prefetch(head_stage.streamed_expert_layers[-1])
             head_saved = saved_inputs_by_stage[head_stage.stage_idx]
-            if head_stage.layer_indices and head_stage.layer_indices[-1] in head_saved:
-                self._prefetch_ckpt_list(head_stage, head_saved[head_stage.layer_indices[-1]])
+            if head_stage.layer_indices:
+                last_l = head_stage.layer_indices[-1]
+                if last_l in head_saved[0]:
+                    self._prefetch_ckpt_list(head_stage, head_saved[0][last_l])
+                if last_l in head_saved[1]:
+                    self._prefetch_ckpt_list(head_stage, head_saved[1][last_l])
 
             grad_h_list, loss_sum, total_tokens, extra_agg = self._run_head_wave(
-                h_list, microbatches, M, loss_fn, pairwise_head_fn
+                h_list, microbatches, M, loss_fn, head_wave_cb
             )
             del h_list
             torch.cuda.synchronize(head_dev)
@@ -1114,6 +1222,12 @@ class LayerMajorEngine:
         t_opt1 = time.perf_counter()
 
         total_s = t_opt1 - t_step0
+        moe_stats_after = get_moe_stash_stats()
+        extra_agg["moe_stash_recorded"] = moe_stats_after["recorded"] - moe_stats_before["recorded"]
+        extra_agg["moe_stash_replayed"] = moe_stats_after["replayed"] - moe_stats_before["replayed"]
+        extra_agg["grouped_mm_fast_calls"] = (
+            moe_stats_after["grouped_mm_fast"] - moe_stats_before["grouped_mm_fast"]
+        )
         fetches = sum(st.stats.num_fetches for st in self.streamers.values())
         h2d_bytes = sum(st.stats.total_h2d_bytes for st in self.streamers.values())
         h2d_gpu_ms = sum(st.stats.total_h2d_gpu_ms for st in self.streamers.values())
@@ -1150,7 +1264,7 @@ class LayerMajorEngine:
     ) -> list[tuple[float, int]]:
         """Run one no-grad Layer-Major forward sweep over `microbatches` (`input_ids`, `labels`)
         to obtain exact reference FP32 sequence log-probabilities on the exact same 3-GPU engine."""
-        from .loss import chunked_sequence_logprob
+        from .loss import batched_wave_sequence_logprobs, chunked_sequence_logprob
 
         M = len(microbatches)
         if M == 0:
@@ -1179,17 +1293,32 @@ class LayerMajorEngine:
         lm_head = self.adapter.get_lm_head()
         out: list[tuple[float, int]] = []
         with torch.cuda.device(head_dev):
-            for m in range(M):
-                hm = h_list[m].to(device=head_dev, dtype=head_dt)
-                with torch.amp.autocast("cuda", dtype=head_dt):
-                    normed = self.adapter.apply_final_norm(hm)
-                    lp, ntok = chunked_sequence_logprob(
-                        normed,
-                        lm_head,
-                        microbatches[m]["labels"],
-                        chunk_size=chunk_size,
-                        vocab_chunk_size=vocab_chunk_size,
-                    )
-                out.append((float(lp.item()), int(ntok)))
-                del hm, normed, lp
+            if M > 1 and not any(p.requires_grad for p in lm_head.parameters()):
+                _, lp_list, ntok_list = batched_wave_sequence_logprobs(
+                    h_list,
+                    lm_head,
+                    [mb["labels"] for mb in microbatches],
+                    self.adapter.apply_final_norm,
+                    head_dev,
+                    head_dt,
+                    vocab_chunk_size=vocab_chunk_size,
+                    requires_grad=False,
+                )
+                for lp, ntok in zip(lp_list, ntok_list):
+                    out.append((float(lp.item()), int(ntok)))
+                del lp_list
+            else:
+                for m in range(M):
+                    hm = h_list[m].to(device=head_dev, dtype=head_dt)
+                    with torch.amp.autocast("cuda", dtype=head_dt):
+                        normed = self.adapter.apply_final_norm(hm)
+                        lp, ntok = chunked_sequence_logprob(
+                            normed,
+                            lm_head,
+                            microbatches[m]["labels"],
+                            chunk_size=chunk_size,
+                            vocab_chunk_size=vocab_chunk_size,
+                        )
+                    out.append((float(lp.item()), int(ntok)))
+                    del hm, normed, lp
         return out

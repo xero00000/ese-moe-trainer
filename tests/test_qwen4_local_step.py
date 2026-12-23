@@ -20,11 +20,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import ese_train  # noqa: F401 - sets UNSLOTH_GGUF_KERNELS & PYTORCH_ALLOC_CONF before torch CUDA init
 import torch
 
 from ese_train.hardware import probe_rig
 from ese_train.layer_major import LayerMajorEngine
-from ese_train.loss import chunked_reinforce_k_loss, chunked_sft_cross_entropy
+from ese_train.loss import batched_wave_sft_head, chunked_reinforce_k_loss, chunked_sft_cross_entropy
 from ese_train.model_adapter import Qwen4ExpGGUFAdapter, load_gguf_packed_on_cpu
 from ese_train.planner import plan_placement
 from ese_train.trainer import build_optimizer
@@ -54,6 +55,9 @@ def main() -> None:
         default="auto",
         help="Slow-GPU activation checkpoint compression policy",
     )
+    parser.add_argument("--no-host-embed", action="store_true", help="Keep frozen embed_tokens on Stage 0 GPU instead of CPU RAM")
+    parser.add_argument("--no-moe-stash", action="store_true", help="Disable Sprint-3 frozen-MoE recompute-skip output stashing")
+    parser.add_argument("--no-wave-head", action="store_true", help="Disable Sprint-3 wave-batched single-decode lm_head")
     args = parser.parse_args()
 
     print("=== 1. Probing 3-GPU Rig ===")
@@ -93,6 +97,8 @@ def main() -> None:
         head_vram_reserve_bytes=int(max(2.40, vram_reserve_gib + 0.50) * 1024**3),
         ring_slots=2,
         force_stream_on_fast_gpu=args.force_stream,
+        offload_frozen_embeddings=not args.no_host_embed,
+        embed_is_trainable=adapter.embed_is_trainable(),
     )
     print("\n" + plan.summary())
 
@@ -108,6 +114,7 @@ def main() -> None:
         fwd_batch_size=args.fwd_bs,
         bwd_batch_size=args.bwd_bs,
         pipeline_waves=args.waves,
+        stash_frozen_moe_outputs=not args.no_moe_stash,
     )
     print(f"  Placement ready in {time.perf_counter() - t_p0:.1f}s")
     for g in rig.gpus:
@@ -149,10 +156,18 @@ def main() -> None:
         loss, ntok = chunked_sft_cross_entropy(h, head, mb["labels"], chunk_size=256, prefer_cce=False)
         return loss, ntok, {}
 
+    def _sft_wave_head(h_wave, head, mb_wave, apply_final_norm, head_dev, head_dt):
+        return batched_wave_sft_head(
+            h_wave, head, mb_wave, apply_final_norm, head_dev, head_dt, chunk_size=256
+        )
+
     print(f"\n=== 4. Running {args.steps} LIVE 3-GPU SFT Optimizer Steps (M={args.microbatches} x T={args.seq_len} = {args.microbatches*args.seq_len} tok/step) ===")
     losses = []
     for step in range(1, args.steps + 1):
-        m = engine.forward_backward_step(microbatches, _sft_loss, optimizer=optimizer, max_grad_norm=1.0)
+        if args.no_wave_head:
+            m = engine.forward_backward_step(microbatches, _sft_loss, optimizer=optimizer, max_grad_norm=1.0)
+        else:
+            m = engine.forward_backward_step(microbatches, wave_head_fn=_sft_wave_head, optimizer=optimizer, max_grad_norm=1.0)
         losses.append(m.loss)
         vram_str = " | ".join(f"cuda:{k}={v:.2f}GiB" for k, v in sorted(m.peak_vram_gib_by_gpu.items()))
         print(
@@ -163,9 +178,11 @@ def main() -> None:
         )
         if m.extra.get("ckpt_formats") or m.extra.get("stage_fwd_s"):
             print(
-                f"    [Sprint-2] waves={m.extra.get('pipeline_waves')} fwd_bs={m.extra.get('fwd_batch_size')} "
+                f"    [Sprint-3] waves={m.extra.get('pipeline_waves')} fwd_bs={m.extra.get('fwd_batch_size')} "
                 f"bwd_bs={m.extra.get('bwd_batch_size')} ckpt={m.extra.get('ckpt_formats')} "
-                f"stage_fwd={m.extra.get('stage_fwd_s')} stage_bwd={m.extra.get('stage_bwd_s')}",
+                f"stage_fwd={m.extra.get('stage_fwd_s')} stage_bwd={m.extra.get('stage_bwd_s')} "
+                f"moe_stash={m.extra.get('moe_stash_recorded',0)}/{m.extra.get('moe_stash_replayed',0)} "
+                f"fast_gmm={m.extra.get('grouped_mm_fast_calls',0)}",
                 flush=True,
             )
         assert torch.isfinite(torch.tensor(m.loss)), "Loss became non-finite!"

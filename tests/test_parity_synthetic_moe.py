@@ -54,11 +54,20 @@ from ese_train.int8_ops import (
 )
 from ese_train.layer_major import LayerMajorEngine, clip_grad_norm_multi_device_
 from ese_train.loss import (
+    batched_wave_sequence_logprobs,
+    batched_wave_sft_head,
     chunked_reinforce_k_loss,
     chunked_sequence_logprob,
     chunked_sft_cross_entropy,
     compute_rpo_dpo_pair_weights,
     vocab_tiled_token_logprobs,
+)
+from ese_train.packing import (
+    active_sequence_length,
+    bucket_and_trim_microbatches,
+    bucket_and_trim_rpo_pairs,
+    pack_sft_sequences,
+    trim_microbatch_padding,
 )
 from ese_train.model_adapter import GenericHFMoEAdapter
 from ese_train.planner import LayerSizeInfo, plan_placement
@@ -1130,12 +1139,229 @@ def test_3gpu_sprint2_wave_1f1b_stacking_parity() -> None:
     print("  PASS: 3-GPU 1F1B Wave Pipeline + Stacking + Compressed Ckpts + RPO-DPO verified!\n")
 
 
+def test_sprint3_packing_and_wave_head_parity(device: torch.device | str = "cpu") -> None:
+    print(f"=== Test 11: Sprint-3 Packing/Trimming & 1x-Decode Wave-Batched lm_head Parity ({device}) ===")
+    torch.manual_seed(303)
+    dev = torch.device(device)
+    H, V = 128, 1024
+    vocab_chunk = 256
+
+    # A. Dynamic zero-pad trimming & length-sorted bucketing (SFT & RPO-DPO)
+    samples = []
+    for act_len in (190, 95, 500, 110, 480, 210):
+        ids = torch.randint(1, V, (1, 1024))
+        lbl = ids.clone()
+        lbl[:, :16] = -100
+        lbl[:, act_len:] = -100
+        samples.append({"input_ids": ids, "labels": lbl})
+
+    trimmed0 = trim_microbatch_padding(samples[0], align_to=64)
+    assert int(trimmed0["input_ids"].shape[1]) == 192, f"Expected 192, got {trimmed0['input_ids'].shape}"
+    assert int((trimmed0["labels"] != -100).sum().item()) == int((samples[0]["labels"] != -100).sum().item())
+
+    groups = bucket_and_trim_microbatches(samples, group_size=2, align_to=64)
+    assert [int(g[0]["input_ids"].shape[1]) for g in groups] == [128, 256, 512]
+    assert sum(int((mb["labels"] != -100).sum().item()) for g in groups for mb in g) == sum(
+        int((s["labels"] != -100).sum().item()) for s in samples
+    )
+
+    pairs = [
+        {
+            "chosen_input_ids": samples[0]["input_ids"],
+            "chosen_labels": samples[0]["labels"],
+            "rejected_input_ids": samples[1]["input_ids"],
+            "rejected_labels": samples[1]["labels"],
+            "ref_chosen_logp": -100.0,
+            "ref_rejected_logp": -120.0,
+        },
+        {
+            "chosen_input_ids": samples[2]["input_ids"],
+            "chosen_labels": samples[2]["labels"],
+            "rejected_input_ids": samples[4]["input_ids"],
+            "rejected_labels": samples[4]["labels"],
+            "ref_chosen_logp": -200.0,
+            "ref_rejected_logp": -210.0,
+        },
+    ]
+    rpo_batches = bucket_and_trim_rpo_pairs(pairs, pairs_per_step=1, align_to=64)
+    assert int(rpo_batches[0][0]["chosen_input_ids"].shape[1]) == 192
+    assert int(rpo_batches[1][0]["chosen_input_ids"].shape[1]) == 512
+
+    # B. First-Fit Decreasing dense packing with position_ids reset + 4D block-diagonal causal mask
+    packed = pack_sft_sequences(samples, max_seq_len=512, align_to=64, build_block_causal_mask=True)
+    assert len(packed) < len(samples), f"Expected packing to reduce bins, got {len(packed)} vs {len(samples)}"
+    for rec in packed:
+        pos = rec["position_ids"][0]
+        if rec["packed_num_docs"] > 1:
+            assert rec["attention_mask"].ndim == 4
+            # Every doc boundary (pos == 0 after index 0) must have label == -100 (zero cross-doc bleed!)
+            boundaries = (pos[1: rec["packed_active_tokens"]] == 0).nonzero(as_tuple=False).reshape(-1) + 1
+            assert boundaries.numel() == rec["packed_num_docs"] - 1
+            for b_idx in boundaries.tolist():
+                assert int(rec["labels"][0, b_idx].item()) == -100, "Cross-doc boundary label not masked!"
+
+    # C. Wave-batched 1x-decode SFT head & sequence logprobs exact parity vs per-microbatch baseline
+    gguf_head = FakeGGUFOutputHead(H, V, bias=False, provide_gather=True, dtype=torch.float32, device=dev)
+    norm_fn = lambda x: x
+    h_base = [torch.randn(1, t, H, device=dev, dtype=torch.float32) for t in (64, 96, 64, 128)]
+    mbs = []
+    for h_i in h_base:
+        t = int(h_i.shape[1])
+        lbl = torch.randint(0, V, (1, t), device=dev)
+        lbl[:, :10] = -100
+        mbs.append({"labels": lbl})
+
+    # Reference per-microbatch SFT CE
+    ref_grads = []
+    ref_loss_sum = 0.0
+    ref_tok_sum = 0
+    for h_i, mb in zip(h_base, mbs):
+        hm = h_i.detach().clone().requires_grad_(True)
+        loss_m, ntok_m = chunked_sft_cross_entropy(hm, gguf_head, mb["labels"], vocab_chunk_size=vocab_chunk, prefer_cce=False)
+        (loss_m / float(len(mbs))).backward()
+        ref_grads.append(hm.grad.detach().clone())
+        ref_loss_sum += float(loss_m.item())
+        ref_tok_sum += ntok_m
+
+    # Wave-batched SFT head: MUST decode vocab V EXACTLY ONCE across all 4 microbatches!
+    gguf_head.decode_row_calls = 0
+    gguf_head.decoded_rows_total = 0
+    gguf_head.gather_row_calls = 0
+    wave_grads, wave_loss, wave_toks, _ = batched_wave_sft_head(
+        h_base, gguf_head, mbs, norm_fn, dev, torch.float32, vocab_chunk_size=vocab_chunk
+    )
+    assert gguf_head.decoded_rows_total == V, f"Expected 1x wave decode ({V}), got {gguf_head.decoded_rows_total}"
+    assert wave_toks == ref_tok_sum
+    assert abs(wave_loss - ref_loss_sum / float(len(mbs))) < 1e-5
+    for rg, wg in zip(ref_grads, wave_grads):
+        diff = float((rg - wg).abs().max().item())
+        cos = float(F.cosine_similarity(rg.flatten(), wg.flatten(), dim=0).item())
+        assert diff < 1e-5 and cos > 0.99999, f"Wave SFT grad mismatch: diff={diff}, cos={cos}"
+
+    # Wave-batched sequence logprobs (used by RPO-DPO!) -> exact 1x decode across all 4 sequences!
+    gguf_head.decode_row_calls = 0
+    gguf_head.decoded_rows_total = 0
+    h_lp_w, lps_w, ntoks_w = batched_wave_sequence_logprobs(
+        h_base,
+        gguf_head,
+        [mb["labels"] for mb in mbs],
+        norm_fn,
+        dev,
+        torch.float32,
+        vocab_chunk_size=vocab_chunk,
+        requires_grad=True,
+    )
+    weights = [0.4, -0.3, 0.25, -0.15]
+    sum(lp * w for lp, w in zip(lps_w, weights)).backward()
+    assert gguf_head.decoded_rows_total == V, f"Expected 1x RPO wave decode ({V}), got {gguf_head.decoded_rows_total}"
+
+    for idx_m, (h_i, mb, w_s, lp_w, nt_w) in enumerate(zip(h_base, mbs, weights, lps_w, ntoks_w)):
+        hm = h_i.detach().clone().requires_grad_(True)
+        lp_r, nt_r = chunked_sequence_logprob(hm, gguf_head, mb["labels"], vocab_chunk_size=vocab_chunk)
+        (lp_r * w_s).backward()
+        assert nt_w == nt_r
+        assert abs(float(lp_w.item()) - float(lp_r.item())) < 1e-4
+        assert float((hm.grad - h_lp_w[idx_m].grad).abs().max().item()) < 1e-5
+
+    print(f"  Verified 1x vocab decode ({V} rows total) across 4-microbatch SFT & RPO waves + zero-bleed packing!")
+    print("  PASS: Sprint-3 packing/trimming & 1x-decode wave-batched lm_head parity verified!\n")
+
+
+def test_3gpu_sprint3_host_embed_and_wave_head_parity() -> None:
+    print("=== Test 12: 3-GPU Sprint-3 Host-RAM Frozen Embeddings + 1x-Decode Wave Head Parity ===")
+    rig = probe_rig(probe_mib=64)
+    torch.manual_seed(4242)
+    base_model = SyntheticMoEModel(n_layers=12, vocab=2048, hidden=256, n_experts=16)
+
+    microbatches = []
+    for _ in range(8):
+        ids = torch.randint(0, 2048, (1, 96))
+        lbl = ids.clone()
+        lbl[:, :12] = -100
+        microbatches.append({"input_ids": ids, "labels": lbl})
+
+    def _build_engine(model: nn.Module, *, offload_embed: bool):
+        adapter = GenericHFMoEAdapter(model)
+        infos, emb_b, head_b = adapter.inspect_sizes()
+        per_layer_b = infos[0].total_bytes
+        fake_rig = copy.deepcopy(rig)
+        for g in fake_rig.gpus:
+            if g.index != fake_rig.fast_stream_gpu_index:
+                g.free_vram_bytes = int(4.5 * per_layer_b) + emb_b + 1024
+            else:
+                g.free_vram_bytes = int(8.0 * per_layer_b) + head_b + 1024
+        plan = plan_placement(
+            fake_rig,
+            infos,
+            embed_bytes=emb_b,
+            head_bytes=head_b,
+            vram_reserve_bytes=0,
+            head_vram_reserve_bytes=0,
+            ring_slots=2,
+            force_stream_on_fast_gpu=True,
+            offload_frozen_embeddings=offload_embed,
+            embed_is_trainable=adapter.embed_is_trainable(),
+            embed_offload_min_bytes=1,  # force host offload even on small synthetic embed table!
+        )
+        eng = LayerMajorEngine(
+            adapter,
+            plan,
+            ckpt_compression="raw",
+            fwd_batch_size=2,
+            bwd_batch_size=2,
+            pipeline_waves=4,
+        )
+        return eng, plan
+
+    m_gpu = copy.deepcopy(base_model)
+    m_cpu = copy.deepcopy(base_model)
+    eng_gpu, plan_gpu = _build_engine(m_gpu, offload_embed=False)
+    eng_cpu, plan_cpu = _build_engine(m_cpu, offload_embed=True)
+    assert plan_gpu.embed_on_cpu is False and m_gpu.model.embed_tokens.weight.is_cuda
+    assert plan_cpu.embed_on_cpu is True and (not m_cpu.model.embed_tokens.weight.is_cuda), "Expected embed_tokens on CPU!"
+
+    def _sft_loss(h, head, mb):
+        loss, ntok = chunked_sft_cross_entropy(h, head, mb["labels"], chunk_size=32, vocab_chunk_size=512, prefer_cce=False)
+        return loss, ntok, {}
+
+    def _wave_sft_head(h_list, lm_head, mbs_w, apply_norm, head_dev, head_dt):
+        return batched_wave_sft_head(
+            h_list, lm_head, mbs_w, apply_norm, head_dev, head_dt, chunk_size=32, vocab_chunk_size=512
+        )
+
+    met_gpu = eng_gpu.forward_backward_step(microbatches, loss_fn=_sft_loss, optimizer=None, max_grad_norm=0.0)
+    met_cpu = eng_cpu.forward_backward_step(microbatches, wave_head_fn=_wave_sft_head, optimizer=None, max_grad_norm=0.0)
+
+    min_cos = 1.0
+    for (n1, p1), (_, p2) in zip(m_gpu.named_parameters(), m_cpu.named_parameters()):
+        if not p1.requires_grad:
+            continue
+        assert p1.grad is not None and p2.grad is not None, f"Missing grad on {n1}"
+        cos = float(F.cosine_similarity(p1.grad.detach().cpu().float().flatten(), p2.grad.detach().cpu().float().flatten(), dim=0).item())
+        min_cos = min(min_cos, cos)
+
+    # Also verify batched compute_sequence_logprobs matches per-sequence reference!
+    lps_batched = eng_cpu.compute_sequence_logprobs(microbatches[:4], chunk_size=32, vocab_chunk_size=512)
+    lps_single = [eng_gpu.compute_sequence_logprobs([mb], chunk_size=32, vocab_chunk_size=512)[0] for mb in microbatches[:4]]
+    max_lp_rel = max(abs(a[0] - b[0]) / max(1.0, abs(b[0])) for a, b in zip(lps_batched, lps_single))
+
+    print(
+        f"  [Host Embed + Wave Head vs GPU Baseline] loss_diff={abs(met_gpu.loss - met_cpu.loss):.2e} | "
+        f"min_cos={min_cos:.6f} | max_seq_logp_rel={max_lp_rel:.2e}"
+    )
+    assert abs(met_gpu.loss - met_cpu.loss) < 5e-4
+    assert min_cos > 0.9999
+    assert max_lp_rel < 1e-4
+    print("  PASS: 3-GPU Sprint-3 Host-RAM Frozen Embeddings + 1x-Decode Wave Head parity verified!\n")
+
+
 def run_cpu_tests() -> None:
     test_gguf_triton_backend_gating()
     test_fake_gguf_int8_conversion_and_peft(device="cpu")
     test_vocab_tiled_online_softmax_parity(device="cpu")
     test_sprint1_compute_dtype_lora_clip_conv_sdpa()
     test_sprint2_ckpt_compress_and_turing_gdr(device="cpu")
+    test_sprint3_packing_and_wave_head_parity(device="cpu")
     print("ALL CPU UNIT TESTS PASSED!")
 
 
@@ -1147,7 +1373,9 @@ def run_gpu_tests() -> None:
     test_fake_gguf_int8_conversion_and_peft(device="cuda:0")
     test_vocab_tiled_online_softmax_parity(device="cuda:0")
     test_sprint2_ckpt_compress_and_turing_gdr(device="cuda:1")
+    test_sprint3_packing_and_wave_head_parity(device="cuda:0")
     test_3gpu_sprint2_wave_1f1b_stacking_parity()
+    test_3gpu_sprint3_host_embed_and_wave_head_parity()
     print("ALL GPU PARITY TESTS PASSED!")
 
 

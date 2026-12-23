@@ -60,6 +60,7 @@ class PlacementPlan:
     head_device_index: int
     head_dtype: torch.dtype
     pinned_host_bytes_needed: int
+    embed_on_cpu: bool = False
 
     def stage_for_layer(self, layer_idx: int) -> StagePlan:
         for s in self.stages:
@@ -68,9 +69,14 @@ class PlacementPlan:
         raise KeyError(f"Layer {layer_idx} not assigned to any stage")
 
     def summary(self) -> str:
+        emb_str = (
+            f"CPU host RAM (frozen, 0.00 GiB VRAM; RoPE -> cuda:{self.embed_device_index})"
+            if self.embed_on_cpu
+            else f"cuda:{self.embed_device_index}"
+        )
         lines = [
             "=== ESE-Train Asymmetric Placement Plan ===",
-            f"Embeddings -> cuda:{self.embed_device_index} | Final Norm + LM Head -> cuda:{self.head_device_index} ({str(self.head_dtype).split('.')[-1]})",
+            f"Embeddings -> {emb_str} | Final Norm + LM Head -> cuda:{self.head_device_index} ({str(self.head_dtype).split('.')[-1]})",
             f"Pinned Host RAM required for streamed frozen experts: {self.pinned_host_bytes_needed / 1024**3:.2f} GiB",
         ]
         for s in self.stages:
@@ -101,6 +107,9 @@ def plan_placement(
     force_stream_on_fast_gpu: bool = False,
     allow_streaming_only_on_fast_gpu: bool = True,
     balance_pipeline_compute: bool = True,
+    offload_frozen_embeddings: bool = True,
+    embed_is_trainable: bool = False,
+    embed_offload_min_bytes: int = 128 * (1024**2),
     force_dtype: torch.dtype | None = None,
 ) -> PlacementPlan:
     """Compute an asymmetric multi-GPU placement plan that eliminates slow-PCIe traffic.
@@ -144,9 +153,15 @@ def plan_placement(
 
     total_eff_speed = sum(_eff_layer_speed(g) for g in ordered_gpus)
 
-    # Stage 0 hosts embeddings; final stage (fast_gpu) hosts final norm + lm_head + loss.
+    # Stage 0 hosts embeddings (or RoPE if frozen large embed_tokens is kept in CPU host RAM).
     embed_dev = ordered_gpus[0].index
     head_dev = fast_gpu.index
+    embed_on_cpu = bool(
+        offload_frozen_embeddings
+        and (not embed_is_trainable)
+        and embed_bytes >= int(embed_offload_min_bytes)
+    )
+    gpu_embed_bytes = 0 if embed_on_cpu else embed_bytes
 
     stages: list[StagePlan] = []
     assignments: list[LayerAssignment] = []
@@ -156,7 +171,7 @@ def plan_placement(
     for s_idx, g in enumerate(static_gpus):
         dt = _stage_dtype(g)
         budget = max(0, g.free_vram_bytes - vram_reserve_bytes)
-        used = embed_bytes if g.index == embed_dev else 0
+        used = gpu_embed_bytes if g.index == embed_dev else 0
         max_stage_layers = n_layers
         if balance_pipeline_compute and not force_stream_on_fast_gpu and len(ordered_gpus) > 1:
             share = _eff_layer_speed(g) / max(1e-6, total_eff_speed)
@@ -203,7 +218,7 @@ def plan_placement(
     rem_infos = list(layer_sizes[next_layer:])
     fg_dt = _stage_dtype(fast_gpu)
     fg_budget = max(0, fast_gpu.free_vram_bytes - head_vram_reserve_bytes)
-    fg_base_used = head_bytes + (embed_bytes if fast_gpu.index == embed_dev else 0)
+    fg_base_used = head_bytes + (gpu_embed_bytes if fast_gpu.index == embed_dev else 0)
 
     # Mandatory resident bytes on fast GPU: dense backbone + trainable LoRA + optimizer states for all rem layers
     dense_and_lora_bytes = sum(
@@ -295,4 +310,5 @@ def plan_placement(
         head_device_index=head_dev,
         head_dtype=fg_dt,
         pinned_host_bytes_needed=pinned_host_bytes,
+        embed_on_cpu=embed_on_cpu,
     )

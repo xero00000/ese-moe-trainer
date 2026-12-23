@@ -53,6 +53,18 @@ class BaseMoEAdapter(abc.ABC):
     def get_embed_modules(self) -> list[nn.Module]:
         """Return input embedding / rotary modules pinned to Stage 0."""
 
+    def get_embed_table_module(self) -> nn.Module | None:
+        """Return the token embedding lookup table (eligible for CPU host-RAM offload when frozen)."""
+        mods = self.get_embed_modules()
+        return mods[0] if mods else None
+
+    def embed_is_trainable(self) -> bool:
+        """Return True if any parameter inside the token embedding table requires gradients."""
+        tbl = self.get_embed_table_module()
+        if tbl is None:
+            return False
+        return any(p.requires_grad for p in tbl.parameters())
+
     @abc.abstractmethod
     def get_head_modules(self) -> list[nn.Module]:
         """Return final norm / mixer / lm_head modules pinned to the Head Stage."""
@@ -228,11 +240,20 @@ class GenericHFMoEAdapter(BaseMoEAdapter):
         embed_device: torch.device,
         embed_dtype: torch.dtype,
     ) -> PreparedMicrobatch:
-        input_ids = batch["input_ids"].to(embed_device)
-        if input_ids.ndim == 1:
-            input_ids = input_ids.unsqueeze(0)
-        B, T = input_ids.shape
-        hidden = self._backbone.embed_tokens(input_ids).to(embed_dtype)
+        raw_ids = batch["input_ids"]
+        if raw_ids.ndim == 1:
+            raw_ids = raw_ids.unsqueeze(0)
+        B, T = raw_ids.shape
+        emb_mod = self._backbone.embed_tokens
+        emb_param = next(emb_mod.parameters(), None)
+        if emb_param is not None and emb_param.device.type == "cpu":
+            # Host-RAM frozen embedding lookup (0 GiB GPU VRAM, ~0.3 ms for T=2048!)
+            hidden = emb_mod(raw_ids.to("cpu", dtype=torch.long)).to(
+                device=embed_device, dtype=embed_dtype, non_blocking=False
+            )
+        else:
+            input_ids = raw_ids.to(embed_device)
+            hidden = emb_mod(input_ids).to(embed_dtype)
         position_ids = batch.get("position_ids")
         if position_ids is None:
             position_ids = torch.arange(T, device=embed_device).unsqueeze(0).expand(B, T)
@@ -311,22 +332,39 @@ class Qwen4ExpGGUFAdapter(BaseMoEAdapter):
     ) -> PreparedMicrobatch:
         from transformers.masking_utils import create_causal_mask, create_recurrent_attention_mask
 
-        input_ids = batch["input_ids"].to(embed_device)
-        if input_ids.ndim == 1:
-            input_ids = input_ids.unsqueeze(0)
+        raw_ids = batch["input_ids"]
+        if raw_ids.ndim == 1:
+            raw_ids = raw_ids.unsqueeze(0)
+        input_ids = raw_ids.to(embed_device)
         attention_mask = batch.get("attention_mask")
         if attention_mask is not None:
             attention_mask = attention_mask.to(embed_device)
             if attention_mask.ndim == 1:
                 attention_mask = attention_mask.unsqueeze(0)
 
-        inputs_embeds = self._backbone.embed_tokens(input_ids).to(embed_dtype)
+        emb_mod = self._backbone.embed_tokens
+        emb_param = next(emb_mod.parameters(), None)
+        if emb_param is not None and emb_param.device.type == "cpu":
+            # Host-RAM frozen embedding lookup (frees ~1.02 GiB VRAM on Stage 0!)
+            inputs_embeds = emb_mod(raw_ids.to("cpu", dtype=torch.long)).to(
+                device=embed_device, dtype=embed_dtype, non_blocking=False
+            )
+        else:
+            inputs_embeds = emb_mod(input_ids).to(embed_dtype)
         ple_input_ids = input_ids
 
-        position_ids = torch.arange(inputs_embeds.shape[1], device=embed_device)
-        position_ids = position_ids.view(1, 1, -1).expand(4, inputs_embeds.shape[0], -1)
-        text_position_ids = position_ids[0]
-        rope_position_ids = position_ids[1:]
+        custom_pos = batch.get("position_ids")
+        if custom_pos is not None:
+            p1d = custom_pos.to(embed_device)
+            if p1d.ndim == 1:
+                p1d = p1d.unsqueeze(0)
+            text_position_ids = p1d
+            rope_position_ids = p1d.unsqueeze(0).expand(3, -1, -1)
+        else:
+            position_ids = torch.arange(inputs_embeds.shape[1], device=embed_device)
+            position_ids = position_ids.view(1, 1, -1).expand(4, inputs_embeds.shape[0], -1)
+            text_position_ids = position_ids[0]
+            rope_position_ids = position_ids[1:]
 
         seq_len = int(inputs_embeds.shape[1])
         idx_budget = getattr(self.config, "indexer_budget", None)

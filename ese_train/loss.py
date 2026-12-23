@@ -769,3 +769,154 @@ def compute_rpo_dpo_pair_weights(
         n_tokens_rejected=int(n_tok_l),
     )
     return w_chosen, w_rejected, stats
+
+
+def batched_wave_sft_head(
+    h_wave: list[torch.Tensor],
+    lm_head: nn.Module,
+    mb_wave: Sequence[dict[str, Any]],
+    apply_final_norm,
+    head_dev: torch.device,
+    head_dt: torch.dtype,
+    *,
+    chunk_size: int = 512,
+    vocab_chunk_size: int = 16384,
+    ignore_index: int = -100,
+) -> tuple[list[torch.Tensor], float, int, dict[str, Any]]:
+    """Wave-batched single-decode SFT head: decodes the 248K `lm_head` ONCE per wave instead of `n_w` times!
+
+    Mathematically identical to averaging per-microbatch SFT cross-entropy (`1 / n_w` across the wave;
+    `LayerMajorEngine._run_head_wave` applies global `n_w / total_m` scaling cleanly).
+    """
+    n_w = len(h_wave)
+    can_tile, _, _ = _can_vocab_tile(lm_head)
+    if not can_tile or n_w <= 1:
+        grad_h: list[torch.Tensor] = []
+        loss_sum = 0.0
+        tok_sum = 0
+        for m in range(n_w):
+            hm = h_wave[m].to(device=head_dev, dtype=head_dt).detach().requires_grad_(True)
+            with torch.amp.autocast("cuda", dtype=head_dt):
+                normed = apply_final_norm(hm)
+                loss_m, n_tok_m = chunked_sft_cross_entropy(
+                    normed,
+                    lm_head,
+                    mb_wave[m]["labels"],
+                    chunk_size=chunk_size,
+                    vocab_chunk_size=vocab_chunk_size,
+                    ignore_index=ignore_index,
+                )
+            (loss_m / float(n_w)).backward()
+            assert hm.grad is not None
+            grad_h.append(hm.grad.detach())
+            loss_sum += float(loss_m.detach().item())
+            tok_sum += int(n_tok_m)
+            del hm, normed, loss_m
+        return grad_h, loss_sum / float(max(1, n_w)), tok_sum, {}
+
+    # Gather ONLY valid supervised token rows across ALL microbatches in the wave -> 1x lm_head decode!
+    hms: list[torch.Tensor] = []
+    sel_hs: list[torch.Tensor] = []
+    sel_ys: list[torch.Tensor] = []
+    counts: list[int] = []
+    for m in range(n_w):
+        hm = h_wave[m].to(device=head_dev, dtype=head_dt).detach().requires_grad_(True)
+        hms.append(hm)
+        with torch.amp.autocast("cuda", dtype=head_dt, enabled=(head_dev.type == "cuda")):
+            normed = apply_final_norm(hm)
+        shift_h = normed[:, :-1, :].contiguous()
+        shift_y = mb_wave[m]["labels"][:, 1:].contiguous().to(head_dev)
+        flat_h = shift_h.reshape(-1, shift_h.shape[-1])
+        flat_y = shift_y.reshape(-1)
+        valid_idx = (flat_y != ignore_index).nonzero(as_tuple=False).squeeze(-1)
+        cnt = int(valid_idx.numel())
+        counts.append(cnt)
+        if cnt > 0:
+            sel_hs.append(flat_h.index_select(0, valid_idx))
+            sel_ys.append(flat_y.index_select(0, valid_idx))
+
+    tok_sum = sum(counts)
+    if tok_sum == 0:
+        return [torch.zeros_like(hm) for hm in hms], 0.0, 0, {}
+
+    cat_h = torch.cat(sel_hs, dim=0)
+    cat_y = torch.cat(sel_ys, dim=0)
+    with torch.amp.autocast("cuda", dtype=head_dt, enabled=(head_dev.type == "cuda")):
+        tok_logp_all = vocab_tiled_token_logprobs(
+            cat_h, lm_head, cat_y, vocab_chunk_size=vocab_chunk_size
+        )
+
+    pos = 0
+    total_loss = tok_logp_all.new_zeros((), dtype=torch.float32)
+    loss_sum = 0.0
+    for cnt in counts:
+        if cnt > 0:
+            lp_m = tok_logp_all[pos : pos + cnt]
+            loss_m = (-lp_m).sum() / float(cnt)
+            total_loss = total_loss + loss_m / float(n_w)
+            loss_sum += float(loss_m.detach().item())
+            pos += cnt
+
+    total_loss.backward()
+    grad_h = [
+        hm.grad.detach() if hm.grad is not None else torch.zeros_like(hm)
+        for hm in hms
+    ]
+    return grad_h, loss_sum / float(n_w), tok_sum, {}
+
+
+def batched_wave_sequence_logprobs(
+    h_wave: list[torch.Tensor],
+    lm_head: nn.Module,
+    labels_wave: Sequence[torch.Tensor],
+    apply_final_norm,
+    head_dev: torch.device,
+    head_dt: torch.dtype,
+    *,
+    vocab_chunk_size: int = 16384,
+    ignore_index: int = -100,
+    requires_grad: bool = True,
+) -> tuple[list[torch.Tensor], list[torch.Tensor], list[int]]:
+    """Compute exact differentiable sequence log-prob sums across all sequences in a wave with ONE `lm_head` decode."""
+    hms: list[torch.Tensor] = []
+    sel_hs: list[torch.Tensor] = []
+    sel_ys: list[torch.Tensor] = []
+    counts: list[int] = []
+    for h_src, lbl in zip(h_wave, labels_wave):
+        hm = h_src.to(device=head_dev, dtype=head_dt).detach()
+        if requires_grad:
+            hm.requires_grad_(True)
+        hms.append(hm)
+        with torch.amp.autocast("cuda", dtype=head_dt, enabled=(head_dev.type == "cuda")):
+            normed = apply_final_norm(hm)
+        shift_h = normed[:, :-1, :].contiguous()
+        shift_y = lbl[:, 1:].contiguous().to(head_dev)
+        flat_h = shift_h.reshape(-1, shift_h.shape[-1])
+        flat_y = shift_y.reshape(-1)
+        valid_idx = (flat_y != ignore_index).nonzero(as_tuple=False).squeeze(-1)
+        cnt = int(valid_idx.numel())
+        counts.append(cnt)
+        if cnt > 0:
+            sel_hs.append(flat_h.index_select(0, valid_idx))
+            sel_ys.append(flat_y.index_select(0, valid_idx))
+
+    if sum(counts) == 0:
+        zeros = [hm.sum().float() * 0.0 for hm in hms]
+        return hms, zeros, counts
+
+    cat_h = torch.cat(sel_hs, dim=0)
+    cat_y = torch.cat(sel_ys, dim=0)
+    with torch.amp.autocast("cuda", dtype=head_dt, enabled=(head_dev.type == "cuda")):
+        tok_logp_all = vocab_tiled_token_logprobs(
+            cat_h, lm_head, cat_y, vocab_chunk_size=vocab_chunk_size
+        )
+
+    logps: list[torch.Tensor] = []
+    pos = 0
+    for hm, cnt in zip(hms, counts):
+        if cnt > 0:
+            logps.append(tok_logp_all[pos : pos + cnt].sum())
+            pos += cnt
+        else:
+            logps.append(hm.sum().float() * 0.0)
+    return hms, logps, counts
