@@ -1,0 +1,76 @@
+# `ese-moe-trainer` (`ESE-Train`)
+
+**Hardware-Calibrated Asymmetric Multi-GPU Double-Buffered Frozen-Expert Streaming Trainer for Sparse MoE Models** — the companion local training engine for **[`Expert Streaming Engine (ESE)`](https://github.com/xero00000/expert-streaming-engine)** (`v2.8.1+`), enabling **100% local, `$0` cloud-cost SFT, RPO-DPO, and Async `REINFORCE-K` (`arXiv:2612.27713`) post-training** on heterogeneous consumer GPU rigs.
+
+**[Main Inference Engine: ESE (`expert-streaming-engine`) →](https://github.com/xero00000/expert-streaming-engine)** ·
+**[Flagship Locally-Trained Model: `Qwen4-35B-Alembic-v3` (HF)](https://huggingface.co/xero0000/Qwen4-35B-Alembic-v3)** ·
+**[Systems Paper](https://huggingface.co/xero0000/Qwen4-35B-Alembic-v3/blob/main/paper/PAPER.md)**
+
+[![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
+[![Companion Engine: ESE](https://img.shields.io/badge/companion%20engine-ESE%20v2.8.1-emerald.svg)](https://github.com/xero00000/expert-streaming-engine)
+
+> **Proven in Production:** `ese-moe-trainer` trained **[`xero0000/Qwen4-35B-Alembic-v3`](https://huggingface.co/xero0000/Qwen4-35B-Alembic-v3)** (56.4B total params w/ PLE, 3B active) 100% locally on 3 consumer GPUs (`RTX 3060 Ti 8G + RTX 2080 SUPER 8G + RTX 3080 10G`, 26 GB aggregate VRAM) — pushing official **KernelBench L1+L2 (`n=200`, FP32 `1e-4`)** by **`+8.0 pp` 1-shot (`61.5% fast_0 / 42.5% fast_1`)** and **`+7.5 pp` 2-turn (`72.0% fast_0 / 52.5% fast_1`)**, surpassing **`Fable 5.1`** and **`Claude Opus 5.5`** on Level 2 Triton kernel fusion (`62.0%` 1-shot / `72.0%` 2-turn)!
+
+![ese-moe-trainer Architecture and Measured Telemetry](assets/fig3_ese_moe_trainer_systems.png)
+
+## Why `ESE-Train`?
+
+Post-training a 35B–56B sparse Mixture-of-Experts (MoE) model on mixed consumer GPUs (e.g., an `RTX 3080 10G` on PCIe Gen4 x16 paired with an `RTX 3060 Ti 8G` on x4 and an `RTX 2080 SUPER 8G` on x1) breaks naive multi-GPU training in four ways:
+1. **Static `device_map="auto"` OOMs** as soon as total expert bytes + activations + optimizer states exceed aggregate VRAM.
+2. **Naive single-GPU block swapping** leaves secondary GPUs idle and pays full PCIe transfer cost on *every microbatch* (`2 × M` sweeps per optimizer step).
+3. **Homogeneous BF16 casts** cripple Turing (`sm_75`) GPUs to software-emulated ~5 TFLOPS instead of ~72 TFLOPS native FP16 Tensor Cores.
+4. **Rotational HDD mmap stalls (`ROTA=1`)** silently crush random 4 KiB page-fault throughput on large per-layer-embedding (PLE) / GGUF models (~80 IOPS).
+
+`ESE-Train` solves all four with a modular 7-part memory-hierarchy co-design:
+- **Live Hardware Probing, Profile Caching & Storage Audit (`ese_train/hardware.py`)**: Measures real pinned H2D/D2H PCIe bandwidth, free VRAM, and FP16 vs. BF16 Tensor Core TFLOPS on every GPU, caches machine-fingerprinted profiles (`ese-train profile`), and flags rotational HDDs (`ROTA=1`) via `check_storage_tier()`.
+- **Asymmetric Pin-First Placement (`ese_train/planner.py`)**: Pins **100% statically resident layers** onto slow-PCIe GPUs (zero expert PCIe traffic over x1/x4 links!) and routes all streaming exclusively through the fastest PCIe link (`Gen4 x16`).
+- **Mixed-Architecture Per-Stage Precision (`ese_train/layer_major.py`)**: Runs Ampere+ (`cc >= 8.0`) stages in native `BF16` and Turing (`cc < 8.0`) stages in native `FP16` Tensor Cores with local stage gradient scaling (`128×`) and FP32 master LoRA weights — unlocking a **`14.5×` speedup** on Turing cards while preserving `>0.9999` cosine gradient parity.
+- **Double-Buffered Frozen-Expert-Only Ping-Pong Ring (`ese_train/streamer.py`)**: Keeps dense weights (`~38 MiB/layer`) and trainable LoRA permanently resident on-GPU while streaming *only* frozen 4-bit routed experts (`~416 MiB/layer`) from page-locked pinned host RAM on an async CUDA copy stream with GPU-side event fences (`O(2 × layer_exps)` streaming VRAM regardless of total expert count).
+- **Layer-Major Microbatch Amortization (`ese_train/layer_major.py`)**: Sweeps all `M = grad_accum` microbatches through each fetched layer before advancing, reducing PCIe weight traffic by **`M×`** (plus free `ring_slots`-layer cache hits at every forward→backward turnaround) while holding peak activation VRAM to **1 layer × 1 microbatch**.
+- **Chunked FP32 248K-Vocab Loss & Pure-Triton Short-Conv (`ese_train/loss.py`, `ese_train/fast_kernels.py`)**: Computes exact chunked (`C=128`) FP32 Cross-Entropy, pairwise chain-rule RPO-DPO, and `REINFORCE-K` losses across 248,320-token vocabularies in `<250 MiB` VRAM (zero `[B, T, V]` logit blowup), alongside `fla-core` pure-Triton `causal_conv1d` (`2.63×–2.94×` faster than reference PyTorch on both Ampere & Turing).
+- **Zero-Quant-Drift `ESE` Rollout Bridge & GGUF LoRA Export (`ese_train/ese_rollout.py`, `ese_train/gguf_export.py`)**: Shares the **exact same single quantized GGUF** between `ESE v2.8.1` rollouts and `ESE-Train` packed `IQ4_XS`/`Q4_K` backprop, and exports native F16 GGUF LoRAs for instant hot-loading.
+
+## Measured End-to-End Benchmarks (`Qwen4-35B-A3B`, 26 GiB Total VRAM, `$0` Cloud Cost)
+
+Evaluated live on a heterogeneous consumer desktop (`RTX 3080 10G [Gen4 x16, 22.4 GiB/s]` + `RTX 3060 Ti 8G [x4, 2.65 GiB/s]` + `RTX 2080 SUPER 8G [x1, 0.70 GiB/s]`, `47 GiB` host RAM, NVMe SSD) training full **40-layer `Qwen4-35B-A3B`** (`56.4B` total params w/ PLE, `256` routed experts, `UD-IQ4_XS` packed GGUF, rank-64 shared-backbone LoRA = `222.1M` trainable params, `expert_tensors = 0`):
+
+### Live Training & Streaming Telemetry
+
+| Workload (40-Layer `Qwen4-35B` `UD-IQ4_XS`) | Context / Batch | Wall Time | Throughput | H2D Traffic / Step | Peak VRAM (`3060 Ti` / `2080S` / `3080`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **Warm SFT Microbenchmark** | `T=1024`, `M=4` | — | `267.3` loss tok/s | `490 ms` (`3.4%`) | `6.43 / 6.90 / 7.03 GiB` |
+| **Async `REINFORCE-K` Microbenchmark** | `T=1024`, `M=4` | — | `262.3` loss tok/s | overlapped | `6.19 / 6.52 / 6.97 GiB` |
+| **`Alembic-v3` Clean Native-Jinja SFT (`40` steps)** | **`T=2048`**, `M=8` | **`~40 min`** | **`150–170` tok/s** | **`13.0 GiB`** (`32` fetches) | **`6.40 / 6.72 / 7.96 GiB`** (0 OOM) |
+| **`Alembic-v3` Clean RPO-DPO (`31` steps)** | **`T=2048`**, `M=8` | **`~28 min`** | **`95–130` tok/s** | **`13.0 GiB`** overlapped | **`6.40 / 6.72 / 7.96 GiB`** (0 OOM) |
+
+### Official Post-Training Gain (`Alembic-v2` → Local 3-GPU `Alembic-v3`, Verified on Blackwell G4)
+
+| Benchmark (`UD-IQ4_XS`, Strict FP32 `1e-4`, `--jinja`, `effort="high"`) | `Alembic-v2` (Cloud Base) | **`Alembic-v3` (100% Local 3-GPU)** | Delta |
+| :--- | :---: | :---: | :---: |
+| **Official KernelBench L1+L2 (`n=200`, 1-Shot)** (`fast_0` / `fast_1_e`) | `53.5%` / `34.5%` | **`61.5%` / `42.5%`** *(L2 `62.0%`!)* | **`+8.0 pp` / `+8.0 pp`** |
+| **Official KernelBench L1+L2 (`n=200`, 2-Turn)** (`fast_0` / `fast_1_e`) | `65.0%` / `45.0%` | **`72.0%` / `52.5%`** *(L2 `72.0%`!)* | **`+7.0 pp` / `+7.5 pp`** |
+| **Multi-File Repo-Repair (`Orig-6`)** | `5/6` (`83.3%`) | **`6/6` (`100.0%`)** | **`+16.7 pp`** |
+| **Median Pass@1 Thinking Length (`KB-200`)** | `4,309` chars | **`3,788` chars** *(5.3× vs Base)* | **`-12.1%`** |
+
+### Exact Numerical Parity (`tests/test_parity_synthetic_moe.py`)
+- **Chunked FP32 `REINFORCE-K` vs. full-logit PyTorch:** `loss_diff = 2.38e-07`, `max_grad_diff = 5.40e-08`.
+- **3-GPU Heterogeneous (`BF16` + Turing `FP16` + 2-slot double-buffered ring) vs. single-GPU PyTorch autograd across 48 LoRA tensors:** **`min_cosine = 0.999954`, `max_abs_diff = 1.13e-05`**.
+
+## Quickstart
+
+```bash
+# 1. Install in editable mode
+pip install -e .
+
+# 2. Calibrate and cache your rig's PCIe bandwidth, FP16/BF16 TFLOPS, VRAM & storage tier
+ese-train profile --check-path /path/to/model.gguf
+
+# 3. Run the 3-GPU heterogeneous numerical parity test suite (BF16 + Turing FP16 + Streamed)
+python tests/test_parity_synthetic_moe.py
+
+# 4. Benchmark live 40-layer Qwen4-35B GGUF streaming SFT + Async REINFORCE-K
+python tests/test_qwen4_local_step.py --gguf /path/to/Qwen4-35B-Alembic-v2-UD-IQ4_XS.gguf
+```
+
+## License
+Apache-2.0.

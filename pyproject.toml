@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ese-moe-trainer"
+version = "0.1.0"
+description = "Hardware-calibrated asymmetric multi-GPU double-buffered frozen-expert streaming trainer for sparse MoE models paired with ESE"
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.4.0",
+    "transformers>=4.48.0",
+    "peft>=0.14.0",
+    "safetensors>=0.4.0",
+]
+
+[project.scripts]
+ese-train = "ese_train.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["ese_train*"]
