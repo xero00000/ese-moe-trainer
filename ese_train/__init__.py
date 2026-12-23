@@ -9,6 +9,13 @@ os.environ.setdefault("UNSLOTH_GGUF_KERNELS", "zoo")
 from .hardware import DEFAULT_PROFILE_CACHE, GPUProfile, RigProfile, check_storage_tier, probe_rig, save_rig_profile
 from .planner import LayerAssignment, PlacementPlan, StagePlan, plan_placement
 from .streamer import FrozenExpertStreamer, StreamStats
+from .ckpt_compress import (
+    AsyncPinnedCheckpointPool,
+    CompressedActivation,
+    PinnedOffloadHandle,
+    compress_activation,
+    decompress_activation,
+)
 from .layer_major import LayerMajorEngine, StepMetrics, clip_grad_norm_multi_device_
 from .loss import (
     RPODPOStats,
@@ -47,6 +54,11 @@ __all__ = [
     "plan_placement",
     "FrozenExpertStreamer",
     "StreamStats",
+    "AsyncPinnedCheckpointPool",
+    "CompressedActivation",
+    "PinnedOffloadHandle",
+    "compress_activation",
+    "decompress_activation",
     "LayerMajorEngine",
     "StepMetrics",
     "clip_grad_norm_multi_device_",

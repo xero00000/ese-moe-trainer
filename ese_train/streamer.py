@@ -92,6 +92,7 @@ class FrozenExpertStreamer:
         self._compute_done: list[torch.cuda.Event] = []
         self._slot_owner: list[int | None] = []
         self._layer_to_slot: dict[int, int] = {}
+        self._active_slot: int | None = None
         self._next_slot: int = 0
         self._max_slab_bytes: int = 0
         self._finalized: bool = False
@@ -239,7 +240,11 @@ class FrozenExpertStreamer:
         if layer_idx in self._layer_to_slot:
             return self._layer_to_slot[layer_idx]
         slot = self._next_slot % self.ring_slots
-        self._next_slot += 1
+        for _ in range(self.ring_slots):
+            slot = self._next_slot % self.ring_slots
+            self._next_slot += 1
+            if slot != self._active_slot:
+                break
         old_owner = self._slot_owner[slot]
         if old_owner is not None and old_owner != layer_idx:
             self._layer_to_slot.pop(old_owner, None)
@@ -280,6 +285,7 @@ class FrozenExpertStreamer:
 
         rec = self._records[layer_idx]
         slot = self._layer_to_slot[layer_idx]
+        self._active_slot = slot
         comp_stream = torch.cuda.current_stream(self.device)
         comp_stream.wait_event(self._copy_done[slot])
 
@@ -312,6 +318,8 @@ class FrozenExpertStreamer:
         with torch.no_grad():
             for sp in rec.specs:
                 sp.param_obj.data = sp.empty_shell
+        if self._active_slot == slot:
+            self._active_slot = None
 
     def reset_slot_bindings(self) -> None:
         """Invalidate cached slot owners (e.g. between phases if needed) safely."""
@@ -320,6 +328,7 @@ class FrozenExpertStreamer:
         torch.cuda.synchronize(self.device)
         self._layer_to_slot.clear()
         self._slot_owner = [None for _ in range(self.ring_slots)]
+        self._active_slot = None
         self._next_slot = 0
 
     def reset_stats(self) -> None:

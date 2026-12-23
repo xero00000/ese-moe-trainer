@@ -45,6 +45,15 @@ def main() -> None:
     parser.add_argument("--int8-frozen", action="store_true", help="Convert frozen dense linear layers to native INT8 Tensor Core ops")
     parser.add_argument("--lora-fp32", action="store_true", help="Keep LoRA adapter weights in FP32 instead of compute dtype")
     parser.add_argument("--vram-reserve", type=float, default=None, help="Per-GPU VRAM reserve in GiB (auto-scales with seq_len)")
+    parser.add_argument("--fwd-bs", type=int, default=2, help="Microbatch stacking size for forward pass")
+    parser.add_argument("--bwd-bs", type=int, default=2, help="Microbatch stacking size for backward recompute pass")
+    parser.add_argument("--waves", type=int, default=4, help="Concurrent 1F1B pipeline waves across GPUs (1=serial)")
+    parser.add_argument(
+        "--ckpt-compress",
+        choices=("auto", "raw", "int8", "int4"),
+        default="auto",
+        help="Slow-GPU activation checkpoint compression policy",
+    )
     args = parser.parse_args()
 
     print("=== 1. Probing 3-GPU Rig ===")
@@ -74,7 +83,7 @@ def main() -> None:
         f"embed={emb_b/1024**3:.2f} GiB | head={head_b/1024**3:.2f} GiB"
     )
 
-    vram_reserve_gib = args.vram_reserve if args.vram_reserve is not None else (2.25 if args.seq_len >= 2048 else 1.65)
+    vram_reserve_gib = args.vram_reserve if args.vram_reserve is not None else (2.40 if args.seq_len >= 2048 else 1.85)
     plan = plan_placement(
         rig,
         infos,
@@ -95,6 +104,10 @@ def main() -> None:
         offload_checkpoints_on_fast_gpu=True,
         keep_checkpoints_on_slow_gpus=True,
         fp16_stage_grad_scale=128.0,
+        ckpt_compression=args.ckpt_compress,
+        fwd_batch_size=args.fwd_bs,
+        bwd_batch_size=args.bwd_bs,
+        pipeline_waves=args.waves,
     )
     print(f"  Placement ready in {time.perf_counter() - t_p0:.1f}s")
     for g in rig.gpus:
@@ -148,6 +161,13 @@ def main() -> None:
             f"{m.tokens_per_sec:.1f} tok/s | H2D={m.h2d_gib:.2f}GiB ({m.h2d_fetches} fetches, {m.h2d_gpu_ms:.0f}ms GPU) | {vram_str}",
             flush=True,
         )
+        if m.extra.get("ckpt_formats") or m.extra.get("stage_fwd_s"):
+            print(
+                f"    [Sprint-2] waves={m.extra.get('pipeline_waves')} fwd_bs={m.extra.get('fwd_batch_size')} "
+                f"bwd_bs={m.extra.get('bwd_batch_size')} ckpt={m.extra.get('ckpt_formats')} "
+                f"stage_fwd={m.extra.get('stage_fwd_s')} stage_bwd={m.extra.get('stage_bwd_s')}",
+                flush=True,
+            )
         assert torch.isfinite(torch.tensor(m.loss)), "Loss became non-finite!"
         assert torch.isfinite(torch.tensor(m.grad_norm)), "Grad norm became non-finite!"
 

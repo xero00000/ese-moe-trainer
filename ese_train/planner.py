@@ -100,6 +100,7 @@ def plan_placement(
     ring_slots: int = 2,
     force_stream_on_fast_gpu: bool = False,
     allow_streaming_only_on_fast_gpu: bool = True,
+    balance_pipeline_compute: bool = True,
     force_dtype: torch.dtype | None = None,
 ) -> PlacementPlan:
     """Compute an asymmetric multi-GPU placement plan that eliminates slow-PCIe traffic.
@@ -134,6 +135,15 @@ def plan_placement(
     def _stage_dtype(g: GPUProfile) -> torch.dtype:
         return force_dtype if force_dtype is not None else g.recommended_dtype
 
+    def _eff_layer_speed(g: GPUProfile) -> float:
+        tf = g.bf16_tflops if _stage_dtype(g) == torch.bfloat16 else g.fp16_tflops
+        # Pre-Ampere GPUs (e.g. Turing sm_75) lack native FLA Triton GDN & FlashAttention-2;
+        # account for effective hybrid-layer compute speed when balancing multi-GPU 1F1B stages.
+        arch_factor = 1.0 if g.cc_major >= 8 else 0.48
+        return max(1.0, float(tf) * arch_factor)
+
+    total_eff_speed = sum(_eff_layer_speed(g) for g in ordered_gpus)
+
     # Stage 0 hosts embeddings; final stage (fast_gpu) hosts final norm + lm_head + loss.
     embed_dev = ordered_gpus[0].index
     head_dev = fast_gpu.index
@@ -147,13 +157,17 @@ def plan_placement(
         dt = _stage_dtype(g)
         budget = max(0, g.free_vram_bytes - vram_reserve_bytes)
         used = embed_bytes if g.index == embed_dev else 0
+        max_stage_layers = n_layers
+        if balance_pipeline_compute and not force_stream_on_fast_gpu and len(ordered_gpus) > 1:
+            share = _eff_layer_speed(g) / max(1e-6, total_eff_speed)
+            max_stage_layers = max(1, int(round(n_layers * share)))
         st = StagePlan(
             stage_idx=s_idx,
             device_index=g.index,
             compute_dtype=dt,
             vram_budget_bytes=budget,
         )
-        while next_layer < n_layers:
+        while next_layer < n_layers and len(st.layer_indices) < max_stage_layers:
             info = layer_sizes[next_layer]
             # Leave at least 1 layer for the fast GPU stage so head stage owns real compute.
             if next_layer == n_layers - 1:

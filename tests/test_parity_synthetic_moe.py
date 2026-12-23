@@ -33,7 +33,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import ese_train
+from ese_train.ckpt_compress import (
+    AsyncPinnedCheckpointPool,
+    compress_activation,
+    decompress_activation,
+)
 from ese_train.fast_kernels import (
+    _turing_fp16_chunk_gated_delta_rule,
     _zero_copy_causal_conv1d_wrapper,
     ensure_gguf_triton_kernels,
     get_gguf_kernel_backend_status,
@@ -905,11 +911,231 @@ def test_sprint1_compute_dtype_lora_clip_conv_sdpa() -> None:
     print("  PASS: Compute-dtype LoRA, FP32StateAdamW, _foreach_norm clip, conv1d & causal SDPA verified!\n")
 
 
+def test_sprint2_ckpt_compress_and_turing_gdr(device: torch.device | str = "cpu") -> None:
+    print(f"=== Test 9: Sprint-2 Group-64 INT8/INT4 Checkpoint Compression, Async Pool & Turing GDN ({device}) ===")
+    torch.manual_seed(2027)
+    dev = torch.device(device)
+    dt = torch.bfloat16 if (dev.type == "cpu" or torch.cuda.get_device_capability(dev)[0] >= 8) else torch.float16
+    x = torch.randn(1, 256, 512, device=dev, dtype=dt) * 1.5
+    raw_bytes = x.numel() * x.element_size()
+
+    # A. Group-64 INT8 compression parity & ratio
+    c8 = compress_activation(x, fmt="int8")
+    x8 = decompress_activation(c8, device=dev, dtype=dt)
+    cos8 = float(F.cosine_similarity(x.float().flatten(), x8.float().flatten(), dim=0).item())
+    ratio8 = raw_bytes / float(c8.nbytes)
+    print(f"  Group-64 INT8: ratio={ratio8:.2f}x, cos={cos8:.6f}")
+    assert ratio8 > 1.85 and cos8 > 0.9999, f"INT8 ckpt failed: ratio={ratio8}, cos={cos8}"
+
+    # B. Group-64 packed INT4 compression parity & ratio
+    c4 = compress_activation(x, fmt="int4")
+    x4 = decompress_activation(c4, device=dev, dtype=dt)
+    cos4 = float(F.cosine_similarity(x.float().flatten(), x4.float().flatten(), dim=0).item())
+    ratio4 = raw_bytes / float(c4.nbytes)
+    print(f"  Group-64 INT4: ratio={ratio4:.2f}x, cos={cos4:.6f}")
+    assert ratio4 > 3.5 and cos4 > 0.994, f"INT4 ckpt failed: ratio={ratio4}, cos={cos4}"
+
+    # C. AsyncPinnedCheckpointPool save -> prefetch -> load -> reuse (zero extra allocs!)
+    pool = AsyncPinnedCheckpointPool(dev)
+    h1 = pool.save_async(x)
+    pool.prefetch_async(h1, dtype=dt)
+    y1 = pool.load(h1, dtype=dt)
+    assert torch.equal(x, y1), "AsyncPinnedCheckpointPool roundtrip mismatch (prefetched)!"
+    alloc_after_1 = pool._allocated_bytes
+    h2 = pool.save_async(x * 2.0)
+    # Test un-prefetched load path (routes safely through copy_stream)
+    y2 = pool.load(h2, dtype=dt)
+    assert torch.equal(x * 2.0, y2), "AsyncPinnedCheckpointPool roundtrip mismatch (direct)!"
+    assert pool._allocated_bytes == alloc_after_1, "Expected pinned buffer pool reuse without new allocation!"
+
+    # D. Turing FP16 Tensor Core Gated Delta Rule parity vs exact PyTorch reference
+    try:
+        from transformers.models.qwen4_exp.modeling_qwen4_exp import torch_chunk_gated_delta_rule
+
+        orig_gdr = getattr(torch_chunk_gated_delta_rule, "_ese_orig_fn", torch_chunk_gated_delta_rule)
+        # Unwrap @use_kernel_func_from_hub_with_fallback so exact FP32 PyTorch reference runs on CPU or CUDA
+        while hasattr(orig_gdr, "__wrapped__"):
+            orig_gdr = orig_gdr.__wrapped__
+        B, T, H, D = 2, 128, 4, 32
+        q_r = torch.randn(B, T, H, D, device=dev, dtype=torch.float32, requires_grad=True)
+        k_r = torch.randn(B, T, H, D, device=dev, dtype=torch.float32, requires_grad=True)
+        v_r = torch.randn(B, T, H, D, device=dev, dtype=torch.float32, requires_grad=True)
+        g_r = (-torch.rand(B, T, H, device=dev, dtype=torch.float32) * 0.5 - 0.05).requires_grad_(True)
+        b_r = (torch.rand(B, T, H, device=dev, dtype=torch.float32) * 0.8 + 0.1).requires_grad_(True)
+        dy = torch.randn(B, T, H, D, device=dev, dtype=torch.float32)
+
+        y_ref, _ = orig_gdr(q_r, k_r, v_r, g=g_r, beta=b_r, chunk_size=64, use_qk_l2norm_in_kernel=True)
+        y_ref.backward(dy)
+
+        gdr_dt = torch.float16 if dev.type == "cuda" else torch.float32
+        q_t = q_r.detach().to(gdr_dt).requires_grad_(True)
+        k_t = k_r.detach().to(gdr_dt).requires_grad_(True)
+        v_t = v_r.detach().to(gdr_dt).requires_grad_(True)
+        g_t = g_r.detach().clone().requires_grad_(True)
+        b_t = b_r.detach().to(gdr_dt).requires_grad_(True)
+
+        y_t, _ = _turing_fp16_chunk_gated_delta_rule(
+            q_t, k_t, v_t, g=g_t, beta=b_t, chunk_size=64, use_qk_l2norm_in_kernel=True
+        )
+        y_t.backward(dy.to(gdr_dt))
+        cos_y = float(F.cosine_similarity(y_ref.flatten(), y_t.float().flatten(), dim=0).item())
+        cos_gq = float(F.cosine_similarity(q_r.grad.flatten(), q_t.grad.float().flatten(), dim=0).item())
+        cos_gv = float(F.cosine_similarity(v_r.grad.flatten(), v_t.grad.float().flatten(), dim=0).item())
+        print(f"  Turing FP16 GDN: cos_y={cos_y:.6f}, cos_gq={cos_gq:.6f}, cos_gv={cos_gv:.6f}")
+        assert min(cos_y, cos_gq, cos_gv) > 0.9995, f"Turing GDN parity failed: {cos_y}/{cos_gq}/{cos_gv}"
+    except ImportError:
+        print("  (Skipped Turing GDN check: qwen4_exp module not installed)")
+    print("  PASS: Sprint-2 checkpoint compression, async pinned pool & Turing GDN verified!\n")
+
+
+def test_3gpu_sprint2_wave_1f1b_stacking_parity() -> None:
+    print("=== Test 10: 3-GPU Concurrent 1F1B Wave Pipeline + Microbatch Stacking + Compressed Ckpts Parity ===")
+    rig = probe_rig(probe_mib=64)
+    torch.manual_seed(1337)
+    base_model = SyntheticMoEModel(n_layers=12, vocab=2048, hidden=256, n_experts=16)
+
+    # M=8 microbatches (4 waves of 2 or 2 waves of 4)
+    microbatches = []
+    for _ in range(8):
+        ids = torch.randint(0, 2048, (1, 96))
+        microbatches.append({"input_ids": ids, "labels": ids.clone()})
+
+    # 1. Exact Reference Single-GPU BF16 Autograd on fast GPU
+    fast_dev = torch.device(f"cuda:{rig.fast_stream_gpu_index}")
+    ref_model = copy.deepcopy(base_model).to(fast_dev)
+    for p in ref_model.parameters():
+        p.data = p.data.to(torch.float32 if p.requires_grad else torch.bfloat16)
+
+    ref_loss_sum = 0.0
+    for mb in microbatches:
+        loss = ref_model.forward_ref(mb["input_ids"].to(fast_dev), mb["labels"].to(fast_dev))
+        (loss / len(microbatches)).backward()
+        ref_loss_sum += float(loss.item())
+    ref_loss = ref_loss_sum / len(microbatches)
+    ref_grads = {n: p.grad.detach().cpu().float().clone() for n, p in ref_model.named_parameters() if p.requires_grad}
+    del ref_model
+    torch.cuda.empty_cache()
+
+    def _build_3gpu_plan(model: nn.Module):
+        adapter = GenericHFMoEAdapter(model)
+        infos, emb_b, head_b = adapter.inspect_sizes()
+        per_layer_b = infos[0].total_bytes
+        fake_rig = copy.deepcopy(rig)
+        for g in fake_rig.gpus:
+            if g.index != fake_rig.fast_stream_gpu_index:
+                g.free_vram_bytes = int(4.2 * per_layer_b) + emb_b + 1024
+            else:
+                g.free_vram_bytes = int(8.0 * per_layer_b) + head_b + 1024
+        plan = plan_placement(
+            fake_rig,
+            infos,
+            embed_bytes=emb_b,
+            head_bytes=head_b,
+            vram_reserve_bytes=0,
+            head_vram_reserve_bytes=0,
+            ring_slots=2,
+            force_stream_on_fast_gpu=True,
+        )
+        return adapter, plan
+
+    def _sft_loss(h, head, mb):
+        loss, ntok = chunked_sft_cross_entropy(h, head, mb["labels"], chunk_size=32, prefer_cce=False)
+        return loss, ntok, {}
+
+    # 2. Test BOTH (waves=2, fwd_bs=4, bwd_bs=2, int8) AND (waves=4, fwd_bs=2, bwd_bs=2, int4)!
+    for waves, fbs, bbs, ckpt_pol, min_req_cos in (
+        (2, 4, 2, "int8", 0.999),
+        (4, 2, 2, "int4", 0.990),
+    ):
+        m_test = copy.deepcopy(base_model)
+        adapter, plan = _build_3gpu_plan(m_test)
+        engine = LayerMajorEngine(
+            adapter,
+            plan,
+            offload_checkpoints_on_fast_gpu=True,
+            keep_checkpoints_on_slow_gpus=True,
+            ckpt_compression=ckpt_pol,
+            fwd_batch_size=fbs,
+            bwd_batch_size=bbs,
+            pipeline_waves=waves,
+        )
+        metrics = engine.forward_backward_step(microbatches, _sft_loss, optimizer=None, max_grad_norm=0.0)
+        min_cos = 1.0
+        for name, p in m_test.named_parameters():
+            if not p.requires_grad:
+                continue
+            assert p.grad is not None, f"Missing grad for {name}"
+            g_s = p.grad.detach().cpu().float()
+            assert torch.isfinite(g_s).all(), f"Non-finite grad in {name}"
+            cos = float(F.cosine_similarity(g_s.reshape(-1), ref_grads[name].reshape(-1), dim=0).item())
+            min_cos = min(min_cos, cos)
+        print(
+            f"  [waves={waves} fbs={fbs} bbs={bbs} ckpt={ckpt_pol}] loss={metrics.loss:.6f} "
+            f"(diff={abs(metrics.loss - ref_loss):.2e}) | min_cos={min_cos:.6f} | "
+            f"fetches={metrics.h2d_fetches} | ckpt_fmt={metrics.extra.get('ckpt_formats')}"
+        )
+        assert abs(metrics.loss - ref_loss) < 5e-3
+        assert min_cos > min_req_cos, f"Sprint-2 wave parity failed: min_cos={min_cos} < {min_req_cos}"
+        del engine, m_test
+        torch.cuda.empty_cache()
+
+    # 3. Verify Pairwise RPO-DPO exact parity between waves=1 and waves=2 (including trainable head norm!)
+    m_dpo1 = copy.deepcopy(base_model)
+    m_dpo1.model.norm.weight.requires_grad_(True)
+    m_dpo2 = copy.deepcopy(m_dpo1)
+    dpo_mbs = []
+    for k in range(8):
+        ids = microbatches[k]["input_ids"]
+        lbl = ids.clone()
+        lbl[:, :16] = -100
+        dpo_mbs.append({"input_ids": ids, "labels": lbl, "ref_logp": -500.0 - 5.0 * (k % 2)})
+
+    def _pair_head(h_list, lm_head, mbs, apply_norm, head_dev, head_dt):
+        n_pairs = len(h_list) // 2
+        grads = []
+        loss_tot = 0.0
+        tok_tot = 0
+        for k in range(n_pairs):
+            hw = h_list[2 * k].to(device=head_dev, dtype=head_dt).detach().requires_grad_(True)
+            hl = h_list[2 * k + 1].to(device=head_dev, dtype=head_dt).detach().requires_grad_(True)
+            lp_w, nw = chunked_sequence_logprob(apply_norm(hw), lm_head, mbs[2 * k]["labels"], chunk_size=32)
+            lp_l, nl = chunked_sequence_logprob(apply_norm(hl), lm_head, mbs[2 * k + 1]["labels"], chunk_size=32)
+            wc, wr, st = compute_rpo_dpo_pair_weights(
+                float(lp_w.detach().item()), float(lp_l.detach().item()),
+                mbs[2 * k]["ref_logp"], mbs[2 * k + 1]["ref_logp"], nw, nl,
+            )
+            (lp_w * (wc / float(n_pairs))).backward()
+            (lp_l * (wr / float(n_pairs))).backward()
+            grads.append(hw.grad.detach())
+            grads.append(hl.grad.detach())
+            loss_tot += st.loss
+            tok_tot += nw + nl
+        return grads, loss_tot / float(n_pairs), tok_tot, {"dpo_loss": loss_tot / float(n_pairs)}
+
+    ad1, pl1 = _build_3gpu_plan(m_dpo1)
+    ad2, pl2 = _build_3gpu_plan(m_dpo2)
+    eng1 = LayerMajorEngine(ad1, pl1, ckpt_compression="raw", fwd_batch_size=2, bwd_batch_size=2, pipeline_waves=1)
+    eng2 = LayerMajorEngine(ad2, pl2, ckpt_compression="raw", fwd_batch_size=2, bwd_batch_size=2, pipeline_waves=2)
+    met1 = eng1.forward_backward_step(dpo_mbs, pairwise_head_fn=_pair_head, optimizer=None, max_grad_norm=0.0)
+    met2 = eng2.forward_backward_step(dpo_mbs, pairwise_head_fn=_pair_head, optimizer=None, max_grad_norm=0.0)
+    dpo_min_cos = 1.0
+    for (n1, p1), (_, p2) in zip(m_dpo1.named_parameters(), m_dpo2.named_parameters()):
+        if not p1.requires_grad:
+            continue
+        assert p1.grad is not None and p2.grad is not None, f"Missing DPO grad on {n1}"
+        cos = float(F.cosine_similarity(p1.grad.detach().cpu().float().flatten(), p2.grad.detach().cpu().float().flatten(), dim=0).item())
+        dpo_min_cos = min(dpo_min_cos, cos)
+    print(f"  [RPO-DPO waves=1 vs waves=2] loss_diff={abs(met1.loss - met2.loss):.2e} | min_cos={dpo_min_cos:.6f}")
+    assert abs(met1.loss - met2.loss) < 1e-3 and dpo_min_cos > 0.9995
+    print("  PASS: 3-GPU 1F1B Wave Pipeline + Stacking + Compressed Ckpts + RPO-DPO verified!\n")
+
+
 def run_cpu_tests() -> None:
     test_gguf_triton_backend_gating()
     test_fake_gguf_int8_conversion_and_peft(device="cpu")
     test_vocab_tiled_online_softmax_parity(device="cpu")
     test_sprint1_compute_dtype_lora_clip_conv_sdpa()
+    test_sprint2_ckpt_compress_and_turing_gdr(device="cpu")
     print("ALL CPU UNIT TESTS PASSED!")
 
 
@@ -920,6 +1146,8 @@ def run_gpu_tests() -> None:
     test_int8_frozen_lora_multigpu_parity()
     test_fake_gguf_int8_conversion_and_peft(device="cuda:0")
     test_vocab_tiled_online_softmax_parity(device="cuda:0")
+    test_sprint2_ckpt_compress_and_turing_gdr(device="cuda:1")
+    test_3gpu_sprint2_wave_1f1b_stacking_parity()
     print("ALL GPU PARITY TESTS PASSED!")
 
 
