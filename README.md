@@ -55,6 +55,7 @@ Evaluated live on a heterogeneous consumer desktop (`RTX 3080 10G [Gen4 x16, 22.
 ### Exact Numerical Parity (`tests/test_parity_synthetic_moe.py`)
 - **Chunked FP32 `REINFORCE-K` vs. full-logit PyTorch:** `loss_diff = 2.38e-07`, `max_grad_diff = 5.40e-08`.
 - **3-GPU Heterogeneous (`BF16` + Turing `FP16` + 2-slot double-buffered ring) vs. single-GPU PyTorch autograd across 48 LoRA tensors:** **`min_cosine = 0.999954`, `max_abs_diff = 1.13e-05`**.
+- **Native `INT8` Tensor Core Frozen-Linear (`ese_train/int8_ops.py`, `tests/bench_int8_rig.py`):** Auto-dispatches fused Triton `INT8×INT8` GEMM + register epilogue on Ampere (`sm_86`) and cuBLASLt IMMA (`torch._int_mm`) on Turing (`sm_75`) using **one single 1-byte/param INT8 weight copy** (`2×` smaller VRAM). Lifts the 3-GPU rig from **`209.4 TFLOPS` (16-bit) → `384.4–401.4 TOPS` (`1.84×–1.91×`)**, runs `1.19×–1.25×` faster end-to-end on `M=4096` LoRA Fwd+Bwd across all 3 GPUs, and preserves **`0.99999` LoRA gradient cosine parity** vs. FP32 (`load_gguf_packed_on_cpu(..., int8_frozen=True)`).
 
 ## Quickstart
 

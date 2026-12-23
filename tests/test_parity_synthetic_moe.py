@@ -328,8 +328,49 @@ def test_rpo_dpo_chunked_parity() -> None:
     print("  PASS: Pairwise Chain-Rule Chunked RPO-DPO is bit-exact!\n")
 
 
+def test_int8_frozen_lora_multigpu_parity() -> None:
+    from ese_train.int8_ops import INT8FrozenLinear, convert_frozen_linears_to_int8
+
+    print("=== Test 4: Native INT8 Tensor Core Frozen-Linear + LoRA Parity (Ampere + Turing) ===")
+    n_dev = torch.cuda.device_count()
+    for dev_idx in range(n_dev):
+        dev = torch.device(f"cuda:{dev_idx}")
+        cc = torch.cuda.get_device_capability(dev_idx)
+        dtype = torch.bfloat16 if cc[0] >= 8 else torch.float16
+        torch.manual_seed(77 + dev_idx)
+        ref = nn.Linear(512, 512, bias=False, device=dev, dtype=torch.float32)
+        ref.weight.requires_grad_(False)
+        wrap = nn.Sequential(copy.deepcopy(ref))
+        n_conv = convert_frozen_linears_to_int8(wrap, min_dim=256)
+        assert n_conv == 1 and isinstance(wrap[0], INT8FrozenLinear)
+        i8 = wrap[0]
+
+        a_ref = nn.Parameter(torch.randn(16, 512, device=dev, dtype=torch.float32) * 0.02)
+        b_ref = nn.Parameter(torch.randn(512, 16, device=dev, dtype=torch.float32) * 0.02)
+        a_i8 = nn.Parameter(a_ref.detach().clone().to(dtype))
+        b_i8 = nn.Parameter(b_ref.detach().clone().to(dtype))
+
+        x_ref = torch.randn(128, 512, device=dev, dtype=torch.float32, requires_grad=True)
+        x_i8 = x_ref.detach().to(dtype).requires_grad_(True)
+        dy = torch.randn(128, 512, device=dev, dtype=torch.float32)
+
+        y_ref = ref(x_ref) + (x_ref @ a_ref.t()) @ b_ref.t()
+        y_ref.backward(dy)
+        y_i8 = i8(x_i8) + (x_i8 @ a_i8.t()) @ b_i8.t()
+        y_i8.backward(dy.to(dtype))
+
+        cos_y = F.cosine_similarity(y_ref.flatten(), y_i8.float().flatten(), dim=0).item()
+        cos_dx = F.cosine_similarity(x_ref.grad.flatten(), x_i8.grad.float().flatten(), dim=0).item()
+        cos_da = F.cosine_similarity(a_ref.grad.flatten(), a_i8.grad.float().flatten(), dim=0).item()
+        cos_db = F.cosine_similarity(b_ref.grad.flatten(), b_i8.grad.float().flatten(), dim=0).item()
+        print(f"  cuda:{dev_idx} (sm_{cc[0]}{cc[1]}): cos(y/dX/dA/dB)={cos_y:.5f}/{cos_dx:.5f}/{cos_da:.5f}/{cos_db:.5f}")
+        assert min(cos_y, cos_dx, cos_da, cos_db) > 0.9995, f"INT8 parity too low on cuda:{dev_idx}"
+    print("  PASS: Native INT8 Tensor Core LoRA parity > 0.9995 across all GPUs!\n")
+
+
 if __name__ == "__main__":
     test_reinforce_k_chunked_parity()
     test_3gpu_layer_major_streaming_parity()
     test_rpo_dpo_chunked_parity()
+    test_int8_frozen_lora_multigpu_parity()
     print("ALL PARITY TESTS PASSED!")

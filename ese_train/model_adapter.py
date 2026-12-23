@@ -374,6 +374,7 @@ def load_gguf_packed_on_cpu(
     target_modules: str | list[str] = QWEN4_SHARED_BACKBONE_LORA_REGEX,
     adapter_checkpoint: str | None = None,
     dtype: torch.dtype = torch.bfloat16,
+    int8_frozen: bool = False,
 ) -> tuple[nn.Module, Any]:
     """Load a packed GGUF MoE (e.g. Qwen4-35B-Alembic-v2 UD-IQ4_XS) cleanly on CPU (0 GiB VRAM peak)
     and attach frozen-expert shared-backbone LoRA ready for ESE-Train 3-GPU asymmetric placement."""
@@ -421,5 +422,10 @@ def load_gguf_packed_on_cpu(
             task_type="CAUSAL_LM",
         )
         model = get_peft_model(model, lora_cfg)
+
+    if int8_frozen:
+        from .int8_ops import convert_frozen_linears_to_int8
+
+        convert_frozen_linears_to_int8(model)
 
     return model, tokenizer

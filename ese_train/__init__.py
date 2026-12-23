@@ -13,6 +13,12 @@ from .loss import (
 )
 from .model_adapter import BaseMoEAdapter, GenericHFMoEAdapter, Qwen4ExpGGUFAdapter
 from .fast_kernels import install_fla_fast_kernels
+from .int8_ops import (
+    INT8FrozenLinear,
+    convert_frozen_linears_to_int8,
+    int8_gemm_dequant_triton,
+    quantize_rowwise_int8_triton,
+)
 
 __all__ = [
     "DEFAULT_PROFILE_CACHE",
@@ -35,4 +41,8 @@ __all__ = [
     "GenericHFMoEAdapter",
     "Qwen4ExpGGUFAdapter",
     "install_fla_fast_kernels",
+    "INT8FrozenLinear",
+    "convert_frozen_linears_to_int8",
+    "quantize_rowwise_int8_triton",
+    "int8_gemm_dequant_triton",
 ]
