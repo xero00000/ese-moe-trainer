@@ -54,6 +54,25 @@ from .int8_ops import (
     quantize_rowwise_int8_triton,
 )
 from .trainer import FP32StateAdamW
+from .fusespec import (
+    DEFAULT_FUSESPEC_TARGET_SUFFIXES,
+    FuseSpecBigramHead,
+    FuseSpecConfig,
+    FuseSpecHeads,
+    FuseSpecMicroVerifier,
+    FuseSpecStepStats,
+    RowGatedLoRALinear,
+    attach_fusespec_row_gated_lora,
+    build_fusespec_training_attention_mask,
+    export_fusespec_to_gguf,
+    fusespec_joint_training_step,
+    fusespec_layer_major_step,
+    fusespec_row_gate,
+    fusespec_select_prefixes_dp,
+    fusespec_soft_embeddings,
+    iter_fusespec_lora_modules,
+    load_gguf_packed_fusespec_on_cpu,
+)
 
 __all__ = [
     "DEFAULT_PROFILE_CACHE",
@@ -105,4 +124,21 @@ __all__ = [
     "quantize_rowwise_int8_triton",
     "int8_gemm_dequant_triton",
     "FP32StateAdamW",
+    "DEFAULT_FUSESPEC_TARGET_SUFFIXES",
+    "FuseSpecConfig",
+    "RowGatedLoRALinear",
+    "attach_fusespec_row_gated_lora",
+    "iter_fusespec_lora_modules",
+    "fusespec_row_gate",
+    "FuseSpecBigramHead",
+    "FuseSpecMicroVerifier",
+    "FuseSpecHeads",
+    "FuseSpecStepStats",
+    "fusespec_soft_embeddings",
+    "fusespec_select_prefixes_dp",
+    "build_fusespec_training_attention_mask",
+    "fusespec_joint_training_step",
+    "fusespec_layer_major_step",
+    "export_fusespec_to_gguf",
+    "load_gguf_packed_fusespec_on_cpu",
 ]

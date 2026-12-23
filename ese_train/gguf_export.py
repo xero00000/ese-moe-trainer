@@ -8,6 +8,10 @@ import subprocess
 import sys
 from pathlib import Path
 
+from .fusespec import export_fusespec_to_gguf
+
+__all__ = ["export_peft_to_gguf_lora", "export_fusespec_to_gguf"]
+
 
 def export_peft_to_gguf_lora(
     adapter_dir: str | Path,

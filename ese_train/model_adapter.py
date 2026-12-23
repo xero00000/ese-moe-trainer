@@ -332,26 +332,35 @@ class Qwen4ExpGGUFAdapter(BaseMoEAdapter):
     ) -> PreparedMicrobatch:
         from transformers.masking_utils import create_causal_mask, create_recurrent_attention_mask
 
-        raw_ids = batch["input_ids"]
-        if raw_ids.ndim == 1:
-            raw_ids = raw_ids.unsqueeze(0)
-        input_ids = raw_ids.to(embed_device)
+        raw_ids = batch.get("input_ids")
+        custom_embeds = batch.get("inputs_embeds")
+        if raw_ids is not None:
+            if raw_ids.ndim == 1:
+                raw_ids = raw_ids.unsqueeze(0)
+            input_ids = raw_ids.to(embed_device)
+        else:
+            input_ids = None
         attention_mask = batch.get("attention_mask")
         if attention_mask is not None:
             attention_mask = attention_mask.to(embed_device)
             if attention_mask.ndim == 1:
                 attention_mask = attention_mask.unsqueeze(0)
 
-        emb_mod = self._backbone.embed_tokens
-        emb_param = next(emb_mod.parameters(), None)
-        if emb_param is not None and emb_param.device.type == "cpu":
-            # Host-RAM frozen embedding lookup (frees ~1.02 GiB VRAM on Stage 0!)
-            inputs_embeds = emb_mod(raw_ids.to("cpu", dtype=torch.long)).to(
-                device=embed_device, dtype=embed_dtype, non_blocking=False
-            )
+        if custom_embeds is not None:
+            inputs_embeds = custom_embeds.to(device=embed_device, dtype=embed_dtype)
         else:
-            inputs_embeds = emb_mod(input_ids).to(embed_dtype)
-        ple_input_ids = input_ids
+            emb_mod = self._backbone.embed_tokens
+            emb_param = next(emb_mod.parameters(), None)
+            if emb_param is not None and emb_param.device.type == "cpu":
+                # Host-RAM frozen embedding lookup (frees ~1.02 GiB VRAM on Stage 0!)
+                inputs_embeds = emb_mod(raw_ids.to("cpu", dtype=torch.long)).to(
+                    device=embed_device, dtype=embed_dtype, non_blocking=False
+                )
+            else:
+                inputs_embeds = emb_mod(input_ids).to(embed_dtype)
+        ple_input_ids = batch.get("ple_input_ids", input_ids)
+        if ple_input_ids is not None:
+            ple_input_ids = ple_input_ids.to(embed_device)
 
         custom_pos = batch.get("position_ids")
         if custom_pos is not None:
@@ -381,16 +390,21 @@ class Qwen4ExpGGUFAdapter(BaseMoEAdapter):
             and standard_mask
         )
 
-        mask_kwargs = {
-            "config": self.config,
-            "inputs_embeds": inputs_embeds,
-            "attention_mask": attention_mask,
-            "past_key_values": None,
-            "position_ids": text_position_ids,
-            "allow_is_causal_skip": allow_causal_skip,
-        }
-        indexed_mask = create_causal_mask(**mask_kwargs)
-        conv_mask = create_recurrent_attention_mask(**mask_kwargs)
+        if attention_mask is not None and attention_mask.ndim == 4:
+            # Explicit 4D structured mask (e.g., FuseSpec prefix-causal + block-bidirectional)
+            indexed_mask = attention_mask.to(device=embed_device, dtype=embed_dtype)
+            conv_mask = None
+        else:
+            mask_kwargs = {
+                "config": self.config,
+                "inputs_embeds": inputs_embeds,
+                "attention_mask": attention_mask,
+                "past_key_values": None,
+                "position_ids": text_position_ids,
+                "allow_is_causal_skip": allow_causal_skip,
+            }
+            indexed_mask = create_causal_mask(**mask_kwargs)
+            conv_mask = create_recurrent_attention_mask(**mask_kwargs)
 
         if getattr(self.config, "ple_layer_ids", None) and conv_mask is not None:
             eos_id = self.config.eos_token_id
