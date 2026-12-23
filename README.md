@@ -64,6 +64,7 @@ Evaluated live on a heterogeneous consumer desktop (`RTX 3080 10G [Gen4 x16, 22.
 | :--- | :---: | :---: | :---: |
 | **Official KernelBench L1+L2 (`n=200`, 1-Shot)** (`fast_0` / `fast_1_e`) | `53.5%` / `34.5%` | **`61.5%` / `42.5%`** *(L2 `62.0%`!)* | **`+8.0 pp` / `+8.0 pp`** |
 | **Official KernelBench L1+L2 (`n=200`, 2-Turn)** (`fast_0` / `fast_1_e`) | `65.0%` / `45.0%` | **`72.0%` / `52.5%`** *(L2 `72.0%`!)* | **`+7.0 pp` / `+7.5 pp`** |
+| **Dynamic-Shape KernelBench L1+L2 (`n=40`, 1-Shot, 3 Odd Shapes)** | — | **`52.5%` dyn `fast_0` (`91.3%` ret.) · L2 `65.0%` / `50.0%` `fast_1`** | [Harness & Receipts →](eval/kernelbench_dynamic/README.md) |
 | **Multi-File Repo-Repair (`Orig-6`)** | `5/6` (`83.3%`) | **`6/6` (`100.0%`)** | **`+16.7 pp`** |
 | **Median Pass@1 Thinking Length (`KB-200`)** | `4,309` chars | **`3,788` chars** *(5.3× vs Base)* | **`-12.1%`** |
 
