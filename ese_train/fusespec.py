@@ -1206,6 +1206,23 @@ def load_gguf_packed_fusespec_on_cpu(
         tap_layer=tap_layer,
     )
     heads = FuseSpecHeads(cfg)
+    # Initialize mask_embd to match the base model's token embedding manifold (pad/eos row)
+    # instead of tiny Gaussian noise, dramatically accelerating Step-1 draft convergence.
+    try:
+        emb_mod = getattr(getattr(model, "model", model), "embed_tokens", None)
+        if emb_mod is not None:
+            init_tok = getattr(model.config, "pad_token_id", None)
+            if init_tok is None:
+                init_tok = getattr(model.config, "eos_token_id", 0)
+            if isinstance(init_tok, list):
+                init_tok = init_tok[0]
+            with torch.no_grad():
+                p0 = next(emb_mod.parameters(), None)
+                dev = p0.device if p0 is not None else torch.device("cpu")
+                e0 = emb_mod(torch.tensor([int(init_tok or 0)], device=dev, dtype=torch.long))[0]
+                heads.mask_embd.copy_(e0.to(device=heads.mask_embd.device, dtype=torch.float32))
+    except Exception:
+        pass
     return model, tokenizer, heads, lora_modules
 
 
@@ -1227,10 +1244,20 @@ def _lookup_embed_module(emb_mod: nn.Module, ids: torch.Tensor, out_device: torc
     return emb.to(device=out_device, dtype=torch.float32)
 
 
-def _lookup_lm_head_rows(lm_head: nn.Module, ids: torch.Tensor, out_device: torch.device) -> torch.Tensor:
+def _lookup_lm_head_rows(
+    lm_head: nn.Module,
+    ids: torch.Tensor,
+    out_device: torch.device,
+    cached_weight: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Fetch frozen output embedding rows [..., H] for candidate token ids (supports GGUF-packed lm_head)."""
     flat = ids.reshape(-1)
     with torch.no_grad():
+        if cached_weight is not None:
+            out = F.embedding(flat.to(cached_weight.device), cached_weight).to(
+                device=out_device, dtype=torch.float32
+            )
+            return out.view(*ids.shape, -1)
         params = getattr(lm_head, "_parameters", {})
         if "weight" in params and isinstance(params["weight"], torch.Tensor) and params["weight"].ndim == 2:
             w = params["weight"]
@@ -1256,6 +1283,7 @@ def fusespec_layer_major_step(
     optimizer_lora: torch.optim.Optimizer | None = None,
     optimizer_heads: torch.optim.Optimizer | None = None,
     max_grad_norm: float = 1.0,
+    cached_lm_head_weight: torch.Tensor | None = None,
 ) -> tuple[Any, FuseSpecStepStats]:
     """Run ONE Algorithm 2 joint FuseSpec training step across asymmetric multi-GPU LayerMajorEngine.
 
@@ -1457,7 +1485,9 @@ def fusespec_layer_major_step(
         # Bigram Head (detached features & logits, Eq. 13)
         k_eff = min(K_bg, int(d_logits.shape[-1]))
         cand_logits, cand_ids = torch.topk(d_logits.detach(), k=k_eff, dim=-1)
-        cand_out_embds = _lookup_lm_head_rows(lm_head_mod, cand_ids, head_dev)
+        cand_out_embds = _lookup_lm_head_rows(
+            lm_head_mod, cand_ids, head_dev, cached_weight=cached_lm_head_weight
+        )
         t_probs_topk = t_probs.gather(-1, cand_ids)
         matches = cand_ids == target_ids.unsqueeze(-1)
         target_pos_in_topk = torch.where(
