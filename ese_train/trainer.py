@@ -51,6 +51,8 @@ class TrainConfig:
     enable_telemetry: bool = True
     telemetry_probe_every: int = 10
     telemetry_spike_z: float = 3.5
+    ple_cartridge_lr_mult: float = 8.0
+    ple_cartridge_weight_decay: float = 0.01
 
 
 class FP32StateAdamW(torch.optim.Optimizer):
@@ -121,21 +123,36 @@ class FP32StateAdamW(torch.optim.Optimizer):
 
 
 def build_optimizer(
-    params: Sequence[nn.Parameter],
+    params: Sequence[nn.Parameter] | Sequence[dict[str, Any]],
     lr: float,
     weight_decay: float = 0.01,
     use_8bit: bool = True,
 ) -> torch.optim.Optimizer:
-    plist = [p for p in params if p.requires_grad]
-    if use_8bit and plist and all(p.is_cuda for p in plist):
+    if params and isinstance(params[0], dict):
+        groups: list[dict[str, Any]] = []
+        flat_params: list[nn.Parameter] = []
+        for g in params:  # type: ignore[union-attr]
+            gp = [p for p in g["params"] if p.requires_grad]
+            if not gp:
+                continue
+            gd = dict(g)
+            gd["params"] = gp
+            groups.append(gd)
+            flat_params.extend(gp)
+        opt_arg: Any = groups
+    else:
+        flat_params = [p for p in params if p.requires_grad]  # type: ignore[arg-type]
+        opt_arg = flat_params
+
+    if use_8bit and flat_params and all(p.is_cuda for p in flat_params):
         try:
             import bitsandbytes as bnb
-            return bnb.optim.AdamW8bit(plist, lr=lr, weight_decay=weight_decay)
+            return bnb.optim.AdamW8bit(opt_arg, lr=lr, weight_decay=weight_decay)
         except Exception:
             pass
-    if any(p.dtype in (torch.float16, torch.bfloat16) for p in plist):
-        return FP32StateAdamW(plist, lr=lr, weight_decay=weight_decay)
-    return torch.optim.AdamW(plist, lr=lr, weight_decay=weight_decay)
+    if any(p.dtype in (torch.float16, torch.bfloat16) for p in flat_params):
+        return FP32StateAdamW(opt_arg, lr=lr, weight_decay=weight_decay)
+    return torch.optim.AdamW(opt_arg, lr=lr, weight_decay=weight_decay)
 
 
 def _cosine_lr(step: int, total_steps: int, warmup_steps: int, base_lr: float, min_lr_ratio: float = 0.1) -> float:
@@ -158,12 +175,40 @@ class ESETrainer:
         self.cfg = cfg
         self.out_dir = Path(cfg.output_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
-        self.optimizer = build_optimizer(
-            engine.trainable_parameters(),
-            lr=cfg.learning_rate,
-            weight_decay=cfg.weight_decay,
-            use_8bit=cfg.use_8bit_adam,
-        )
+        trainable = engine.trainable_parameters()
+        cart_ids: set[int] = set()
+        for _m_name, mod in engine.adapter.model.named_modules():
+            if type(mod).__name__ == "SparsePLECartridgeEmbedding" and hasattr(mod, "delta_weight"):
+                cart_ids.add(id(mod.delta_weight))
+        cart_params = [p for p in trainable if id(p) in cart_ids]
+        base_params = [p for p in trainable if id(p) not in cart_ids]
+        if cart_params and cfg.ple_cartridge_lr_mult != 1.0:
+            opt_groups: Any = []
+            if base_params:
+                opt_groups.append(
+                    {"params": base_params, "lr": cfg.learning_rate, "weight_decay": cfg.weight_decay, "lr_mult": 1.0}
+                )
+            opt_groups.append(
+                {
+                    "params": cart_params,
+                    "lr": cfg.learning_rate * cfg.ple_cartridge_lr_mult,
+                    "weight_decay": cfg.ple_cartridge_weight_decay,
+                    "lr_mult": cfg.ple_cartridge_lr_mult,
+                }
+            )
+            self.optimizer = build_optimizer(
+                opt_groups,
+                lr=cfg.learning_rate,
+                weight_decay=cfg.weight_decay,
+                use_8bit=cfg.use_8bit_adam,
+            )
+        else:
+            self.optimizer = build_optimizer(
+                trainable,
+                lr=cfg.learning_rate,
+                weight_decay=cfg.weight_decay,
+                use_8bit=cfg.use_8bit_adam,
+            )
         self.history: list[dict[str, Any]] = []
         self.telemetry: TrainingTelemetry | None = (
             TrainingTelemetry(
@@ -191,7 +236,7 @@ class ESETrainer:
 
     def _set_lr(self, lr: float) -> None:
         for pg in self.optimizer.param_groups:
-            pg["lr"] = lr
+            pg["lr"] = lr * float(pg.get("lr_mult", 1.0))
 
     def _save_adapter(self, tag: str) -> Path:
         ckpt_dir = self.out_dir / tag
