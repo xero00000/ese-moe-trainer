@@ -258,6 +258,22 @@ class ESETrainer:
         else:
             sd = {k: v.detach().cpu() for k, v in model.state_dict().items() if v.requires_grad}
             torch.save(sd, ckpt_dir / "trainable_weights.pt")
+        # Also checkpoint any attached SparsePLECartridgeEmbedding wrappers cleanly as GGUF v3
+        try:
+            from .ple_cartridge import SparsePLECartridgeEmbedding, export_ple_cartridge_gguf
+
+            c_idx = 0
+            for _m_name, mod in model.named_modules():
+                if isinstance(mod, SparsePLECartridgeEmbedding):
+                    suf = "" if c_idx == 0 else f"_L{c_idx}"
+                    export_ple_cartridge_gguf(
+                        mod,
+                        ckpt_dir / f"ple_cartridge_{mod.cartridge_domain}{suf}.gguf",
+                        export_dtype="f16",
+                    )
+                    c_idx += 1
+        except Exception:
+            pass
         return ckpt_dir
 
     def train_sft(self, samples: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
