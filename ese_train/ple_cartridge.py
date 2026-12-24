@@ -437,6 +437,8 @@ class SparsePLECartridgeEmbedding(nn.Module):
     def forward(self, indices: torch.Tensor) -> torch.Tensor:
         base_out = self.base_embedding(indices)
         dev = self.delta_weight.device
+        target_dtype = self.delta_weight.dtype
+        out = base_out.to(device=dev, dtype=target_dtype)
         ids = indices.to(device=dev, dtype=torch.long)
         k_rows = self.row_indices.numel()
 
@@ -450,13 +452,13 @@ class SparsePLECartridgeEmbedding(nn.Module):
 
         if not bool(hit.any().item()):
             # Still attach a zero-gradient path to delta_weight so autograd graphs stay consistent
-            return base_out + (self.delta_weight[0, 0] * 0.0).to(device=base_out.device, dtype=base_out.dtype)
+            return out + (self.delta_weight[0, 0] * 0.0)
 
         # Sparse gather on active slots only; unmatched positions get exact 0.0
-        gathered = self.delta_weight[clamped] * hit.unsqueeze(-1).to(dtype=self.delta_weight.dtype)
+        gathered = self.delta_weight[clamped] * hit.unsqueeze(-1).to(dtype=target_dtype)
         if self.scale != 1.0:
             gathered = gathered * self.scale
-        return base_out + gathered.to(device=base_out.device, dtype=base_out.dtype)
+        return out + gathered
 
     def to_spec(self) -> PLECartridgeSpec:
         return PLECartridgeSpec(

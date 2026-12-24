@@ -124,8 +124,11 @@ class BaseMoEAdapter(abc.ABC):
         skip = skip_params or set()
         keep_lora_fp32 = self.lora_fp32 if lora_fp32 is None else bool(lora_fp32)
         for mod_name, mod in layer.named_modules():
-            # Skip mmap'd frozen tables (e.g., UnslothFrozenTableEmbedding) that live in host mmap!
+            # Skip mmap'd frozen tables (e.g., UnslothFrozenTableEmbedding) that live in host mmap,
+            # but keep their output decode dtype aligned with this stage's compute_dtype (e.g. Turing FP16).
             if "FrozenTable" in type(mod).__name__:
+                if hasattr(mod, "table_dtype"):
+                    mod.table_dtype = compute_dtype
                 continue
             for pname, p in mod.named_parameters(recurse=False):
                 if id(p) in skip:
