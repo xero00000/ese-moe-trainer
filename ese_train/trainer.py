@@ -24,6 +24,7 @@ from .loss import (
     compute_rpo_dpo_pair_weights,
 )
 from .packing import bucket_and_trim_microbatches, bucket_and_trim_rpo_pairs
+from .telemetry import TrainingTelemetry
 
 
 @dataclass
@@ -47,6 +48,9 @@ class TrainConfig:
     trim_align_to: int = 64
     log_every: int = 1
     save_every: int = 50
+    enable_telemetry: bool = True
+    telemetry_probe_every: int = 10
+    telemetry_spike_z: float = 3.5
 
 
 class FP32StateAdamW(torch.optim.Optimizer):
@@ -161,6 +165,29 @@ class ESETrainer:
             use_8bit=cfg.use_8bit_adam,
         )
         self.history: list[dict[str, Any]] = []
+        self.telemetry: TrainingTelemetry | None = (
+            TrainingTelemetry(
+                self.out_dir,
+                probe_every=cfg.telemetry_probe_every,
+                spike_z=cfg.telemetry_spike_z,
+            )
+            if cfg.enable_telemetry
+            else None
+        )
+
+    def _observe_telemetry(self, step: int, total_steps: int, loss: float, rec: dict[str, Any]) -> str:
+        if self.telemetry is None:
+            return ""
+        probe_rec = self.telemetry.on_step(
+            step,
+            loss,
+            self.engine.adapter.model,
+            self.optimizer,
+            force_probe=(step == total_steps),
+        )
+        if len(probe_rec) > 1:
+            rec["telemetry"] = {k: v for k, v in probe_rec.items() if k != "step"}
+        return TrainingTelemetry.format_brief(probe_rec)
 
     def _set_lr(self, lr: float) -> None:
         for pg in self.optimizer.param_groups:
@@ -230,15 +257,19 @@ class ESETrainer:
                 )
                 step += 1
                 rec = {"step": step, "epoch": epoch, "lr": lr, **asdict(m)}
+                telem_brief = self._observe_telemetry(step, total_steps, m.loss, rec)
                 self.history.append(rec)
                 if step % self.cfg.log_every == 0 or step == total_steps:
                     vram_str = " ".join(f"g{k}:{v:.2f}G" for k, v in sorted(m.peak_vram_gib_by_gpu.items()))
+                    telem_suffix = f" | {telem_brief}" if telem_brief else ""
                     print(
                         f"[ESE-Train SFT] step {step}/{total_steps} | loss={m.loss:.4f} | "
                         f"gnorm={m.grad_norm:.3f} | {m.tokens_per_sec:.1f} tok/s ({m.step_time_s:.2f}s) | "
-                        f"H2D={m.h2d_gib:.2f}GiB ({m.h2d_fetches}f) | {vram_str}",
+                        f"H2D={m.h2d_gib:.2f}GiB ({m.h2d_fetches}f) | {vram_str}{telem_suffix}",
                         flush=True,
                     )
+                elif "telemetry" in rec and "anomaly" in rec["telemetry"]:
+                    print(f"[ESE-Train TELEMETRY] step {step}/{total_steps} | {telem_brief}", flush=True)
                 if self.cfg.save_every > 0 and step % self.cfg.save_every == 0:
                     self._save_adapter(f"checkpoint-{step}")
 
@@ -292,16 +323,20 @@ class ESETrainer:
                 )
                 step += 1
                 rec = {"step": step, "epoch": epoch, "lr": lr, **asdict(m)}
+                telem_brief = self._observe_telemetry(step, total_steps, m.loss, rec)
                 self.history.append(rec)
                 if step % self.cfg.log_every == 0 or step == total_steps:
                     vram_str = " ".join(f"g{k}:{v:.2f}G" for k, v in sorted(m.peak_vram_gib_by_gpu.items()))
+                    telem_suffix = f" | {telem_brief}" if telem_brief else ""
                     print(
                         f"[ESE-Train RK] step {step}/{total_steps} | loss={m.loss:.4f} | "
                         f"kl={m.extra.get('kl_loss', 0):.4f} ratio={m.extra.get('mean_ratio', 1):.3f} "
                         f"clip={m.extra.get('clip_frac', 0)*100:.1f}% | "
-                        f"{m.tokens_per_sec:.1f} tok/s ({m.step_time_s:.2f}s) | {vram_str}",
+                        f"{m.tokens_per_sec:.1f} tok/s ({m.step_time_s:.2f}s) | {vram_str}{telem_suffix}",
                         flush=True,
                     )
+                elif "telemetry" in rec and "anomaly" in rec["telemetry"]:
+                    print(f"[ESE-Train TELEMETRY] step {step}/{total_steps} | {telem_brief}", flush=True)
                 if self.cfg.save_every > 0 and step % self.cfg.save_every == 0:
                     self._save_adapter(f"checkpoint-{step}")
 
@@ -536,16 +571,20 @@ class ESETrainer:
                 )
                 step += 1
                 rec = {"step": step, "epoch": epoch, "lr": lr, **asdict(m)}
+                telem_brief = self._observe_telemetry(step, total_steps, m.loss, rec)
                 self.history.append(rec)
                 if step % self.cfg.log_every == 0 or step == total_steps:
                     vram_str = " ".join(f"g{k}:{v:.2f}G" for k, v in sorted(m.peak_vram_gib_by_gpu.items()))
+                    telem_suffix = f" | {telem_brief}" if telem_brief else ""
                     print(
                         f"[ESE-Train RPO-DPO] step {step}/{total_steps} | loss={m.loss:.4f} "
                         f"(dpo={m.extra.get('dpo_loss', 0):.4f} sft={m.extra.get('sft_loss', 0):.4f} "
                         f"margin={m.extra.get('margin', 0):+.2f} acc={m.extra.get('reward_acc', 0)*100:.0f}%) | "
-                        f"gnorm={m.grad_norm:.3f} | {m.tokens_per_sec:.1f} tok/s ({m.step_time_s:.2f}s) | {vram_str}",
+                        f"gnorm={m.grad_norm:.3f} | {m.tokens_per_sec:.1f} tok/s ({m.step_time_s:.2f}s) | {vram_str}{telem_suffix}",
                         flush=True,
                     )
+                elif "telemetry" in rec and "anomaly" in rec["telemetry"]:
+                    print(f"[ESE-Train TELEMETRY] step {step}/{total_steps} | {telem_brief}", flush=True)
                 if self.cfg.save_every > 0 and step % self.cfg.save_every == 0:
                     self._save_adapter(f"checkpoint-{step}")
 
