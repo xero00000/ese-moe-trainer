@@ -439,7 +439,7 @@ class SparsePLECartridgeEmbedding(nn.Module):
         dev = self.delta_weight.device
         target_dtype = self.delta_weight.dtype
         out = base_out.to(device=dev, dtype=target_dtype)
-        ids = indices.to(device=dev, dtype=torch.long)
+        ids = indices.to(device=dev, dtype=torch.long).contiguous()
         k_rows = self.row_indices.numel()
 
         pos = torch.searchsorted(self.row_indices, ids)

@@ -261,62 +261,79 @@ class PinnedOffloadHandle:
     host_buf: torch.Tensor
     shape: tuple[int, ...]
     dtype: torch.dtype
+    backing_slab: torch.Tensor | None = None
     copy_done: torch.cuda.Event | None = None
     prefetched_gpu: torch.Tensor | None = None
     prefetch_done: torch.cuda.Event | None = None
 
 
 class AsyncPinnedCheckpointPool:
-    """Reusable pinned host checkpoint pool with dedicated async CUDA copy stream.
+    """Shape-agnostic reusable pinned host slab pool with dedicated async CUDA copy stream.
 
-    Avoids per-step pageable `.to("cpu")` host allocations (which serialize at ~2 GiB/s) and
-    achieves full PCIe DMA speed (~22 GiB/s on Gen4 x16) overlapped with GPU layer compute via
-    async D2H saves in forward and async H2D lookahead prefetches in backward.
+    Stores reusable 1D pinned `uint8` slabs (not keyed by exact tensor shape) so variable-length
+    or bucket-trimmed batches NEVER leak unswappable pinned RAM across sequence lengths.
     """
 
-    def __init__(self, device: torch.device, max_pinned_bytes: int = 8 * (1024**3)) -> None:
+    def __init__(self, device: torch.device, max_pinned_bytes: int = 3 * (1024**3)) -> None:
         self.device = device
         self.max_pinned_bytes = int(max_pinned_bytes)
         self.copy_stream = torch.cuda.Stream(device=device) if device.type == "cuda" else None
-        self._free_by_key: dict[tuple[tuple[int, ...], torch.dtype], list[torch.Tensor]] = {}
+        self._free_slabs: list[torch.Tensor] = []
         self._allocated_bytes: int = 0
 
-    def _acquire_host_buf(self, shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
-        key = (shape, dtype)
-        pool = self._free_by_key.get(key)
-        if pool:
-            return pool.pop()
+    def _acquire_host_buf(self, shape: tuple[int, ...], dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor | None]:
         nbytes = int(torch.empty(0, dtype=dtype).element_size())
         for d in shape:
             nbytes *= int(d)
+        # Best-fit reuse of an existing pinned slab (zero alloc, zero shape fragmentation!)
+        best_idx = -1
+        best_sz = 1 << 62
+        for i, slab in enumerate(self._free_slabs):
+            sz = int(slab.numel())
+            if sz >= nbytes and sz < best_sz:
+                best_idx = i
+                best_sz = sz
+                if sz == nbytes:
+                    break
+        if best_idx >= 0:
+            slab = self._free_slabs.pop(best_idx)
+            view = slab[:nbytes].view(dtype).reshape(shape)
+            return view, slab
+
+        # Evict smaller unused pinned slabs if we would otherwise exceed max_pinned_bytes
+        while self._free_slabs and (self._allocated_bytes + nbytes > self.max_pinned_bytes):
+            dropped = self._free_slabs.pop(0)
+            self._allocated_bytes = max(0, self._allocated_bytes - int(dropped.numel()))
+            del dropped
+
         pin = (self.device.type == "cuda") and (self._allocated_bytes + nbytes <= self.max_pinned_bytes)
         if pin:
             try:
-                buf = torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+                slab = torch.empty((nbytes,), dtype=torch.uint8, device="cpu", pin_memory=True)
                 self._allocated_bytes += nbytes
-                return buf
+                return slab.view(dtype).reshape(shape), slab
             except RuntimeError:
                 pass
-        return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=False)
+        return torch.empty(shape, dtype=dtype, device="cpu", pin_memory=False), None
 
     def release(self, handle: PinnedOffloadHandle) -> None:
-        """Return a pinned host buffer to the pool for instant zero-alloc reuse next step."""
+        """Return a pinned host slab to the pool for instant shape-agnostic reuse."""
         handle.prefetched_gpu = None
         handle.prefetch_done = None
         handle.copy_done = None
-        if handle.host_buf.is_pinned():
-            key = (handle.shape, handle.dtype)
-            self._free_by_key.setdefault(key, []).append(handle.host_buf)
+        if handle.backing_slab is not None and handle.backing_slab.is_pinned():
+            self._free_slabs.append(handle.backing_slab)
+            handle.backing_slab = None
 
     def save_async(self, x: torch.Tensor) -> PinnedOffloadHandle:
         """Schedule an asynchronous D2H copy of `x` onto `self.copy_stream`."""
-        x_det = x.detach()
+        x_det = x.detach().contiguous()
         shape = tuple(x_det.shape)
         dtype = x_det.dtype
-        host_buf = self._acquire_host_buf(shape, dtype)
+        host_buf, slab = self._acquire_host_buf(shape, dtype)
         if self.copy_stream is None or not x_det.is_cuda:
             host_buf.copy_(x_det)
-            return PinnedOffloadHandle(host_buf=host_buf, shape=shape, dtype=dtype)
+            return PinnedOffloadHandle(host_buf=host_buf, shape=shape, dtype=dtype, backing_slab=slab)
 
         with torch.cuda.device(self.device):
             ready = torch.cuda.Event()
@@ -328,7 +345,7 @@ class AsyncPinnedCheckpointPool:
                 x_det.record_stream(self.copy_stream)
                 host_buf.copy_(x_det, non_blocking=host_buf.is_pinned())
                 done.record(self.copy_stream)
-        return PinnedOffloadHandle(host_buf=host_buf, shape=shape, dtype=dtype, copy_done=done)
+        return PinnedOffloadHandle(host_buf=host_buf, shape=shape, dtype=dtype, backing_slab=slab, copy_done=done)
 
     def prefetch_async(self, handle: PinnedOffloadHandle, dtype: torch.dtype | None = None) -> None:
         """Prefetch `handle` back to GPU asynchronously on `self.copy_stream`."""
