@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass, field
+import math
 import threading
 import time
 from typing import Any, Callable, Literal, Sequence
@@ -1211,11 +1212,24 @@ class LayerMajorEngine:
             extra_agg["ckpt_formats"] = ckpt_formats
 
         # =====================================================================
-        # PHASE 4: GLOBAL GRAD CLIP + OPTIMIZER STEP
+        # PHASE 4: GLOBAL GRAD CLIP + FINITE-GRAD GUARD + OPTIMIZER STEP
         # =====================================================================
         t_opt0 = time.perf_counter()
         grad_norm = self.clip_grad_norm_(max_grad_norm)
-        if optimizer is not None:
+        if not math.isfinite(grad_norm):
+            # Dynamic FP16 GradScaler backoff: never poison weights on a single Turing FP16 overflow!
+            for p in self.trainable_parameters():
+                p.grad = None
+            old_scale = float(self.fp16_stage_grad_scale)
+            if old_scale > 1.0:
+                self.fp16_stage_grad_scale = max(1.0, old_scale * 0.5)
+            extra_agg["skipped_nonfinite_step"] = True
+            print(
+                f"[ESE-Train] Non-finite grad_norm={grad_norm} — skipped optimizer.step() "
+                f"(fp16_stage_grad_scale {old_scale:.1f} -> {self.fp16_stage_grad_scale:.1f})",
+                flush=True,
+            )
+        elif optimizer is not None:
             optimizer.step()
             for g in self.plan.rig.gpus:
                 torch.cuda.synchronize(g.device)

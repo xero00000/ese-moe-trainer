@@ -193,6 +193,8 @@ def lora_exact_singular_values(lora_a: torch.Tensor, lora_b: torch.Tensor, scale
         b = lora_b.detach().to(dtype=torch.float64)  # (d_out, r)
         if a.ndim != 2 or b.ndim != 2 or a.shape[0] != b.shape[1]:
             raise ValueError(f"Invalid LoRA shapes: A={tuple(a.shape)}, B={tuple(b.shape)}")
+        if not (torch.isfinite(a).all() and torch.isfinite(b).all()):
+            return torch.full((a.shape[0],), float("nan"), dtype=torch.float64)
         _, rb = torch.linalg.qr(b, mode="reduced")        # (r, r)
         _, ra = torch.linalg.qr(a.T, mode="reduced")      # (r, r)
         core = (rb @ ra.T) * float(scale)                 # (r, r)
