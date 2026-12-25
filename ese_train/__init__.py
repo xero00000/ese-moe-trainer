@@ -105,6 +105,16 @@ from .ple_cartridge import (
     load_ple_cartridge_gguf,
     mine_hot_ple_rows,
 )
+from .mhc_loop import (
+    MHC_LOOP_FORMAT_VERSION,
+    MHCLoopConfig,
+    MHCLoopLayerAdapter,
+    MHCLoopModule,
+    MHCStreamBridge,
+    OracleBenefitGate,
+    compute_loop_advantage_loss,
+    export_mhc_loop_gguf,
+)
 
 __all__ = [
     "DEFAULT_PROFILE_CACHE",
@@ -203,4 +213,12 @@ __all__ = [
     "export_ple_cartridge_gguf",
     "load_ple_cartridge_gguf",
     "PLECartridgeAutoRouter",
+    "MHC_LOOP_FORMAT_VERSION",
+    "MHCLoopConfig",
+    "MHCStreamBridge",
+    "MHCLoopLayerAdapter",
+    "OracleBenefitGate",
+    "MHCLoopModule",
+    "compute_loop_advantage_loss",
+    "export_mhc_loop_gguf",
 ]
