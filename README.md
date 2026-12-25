@@ -4,12 +4,15 @@
 
 **[Main Inference Engine: ESE (`expert-streaming-engine`) →](https://github.com/xero00000/expert-streaming-engine)** ·
 **[Bit-Exact INT4 RL Lab: `zerodrift-intrl`](https://github.com/xero00000/zerodrift-intrl)** ·
-**[Flagship Locally-Trained Model: `Qwen4-35B-Alembic-v3` (HF)](https://huggingface.co/xero0000/Qwen4-35B-Alembic-v3)** ·
+**[Flagship Locally-Trained Models: `Alembic-v4` (HF)](https://huggingface.co/xero0000/Qwen4-35B-Alembic-v4)** ·
+**[`Alembic-v3` (HF)](https://huggingface.co/xero0000/Qwen4-35B-Alembic-v3)** ·
+**[Discord Community](https://discord.gg/A7cHGupjKx)** ·
 **[Systems Paper](https://huggingface.co/xero0000/Qwen4-35B-Alembic-v3/blob/main/paper/PAPER.md)**
 
 [![License: Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Companion Engine: ESE](https://img.shields.io/badge/companion%20engine-ESE%20v2.9.0-emerald.svg)](https://github.com/xero00000/expert-streaming-engine)
 [![Companion Lab: ZeroDrift-IntRL](https://img.shields.io/badge/companion%20lab-ZeroDrift--IntRL-7c3aed.svg)](https://github.com/xero00000/zerodrift-intrl)
+[![Discord Community](https://img.shields.io/badge/Discord-Join%20ESE%20Community-5865F2.svg?logo=discord&logoColor=white)](https://discord.gg/A7cHGupjKx)
 
 > **Proven in Production:** `ese-moe-trainer` trained **[`xero0000/Qwen4-35B-Alembic-v3`](https://huggingface.co/xero0000/Qwen4-35B-Alembic-v3)** (56.4B total params w/ PLE, 3B active) 100% locally on 3 consumer GPUs (`RTX 3060 Ti 8G + RTX 2080 SUPER 8G + RTX 3080 10G`, 26 GB aggregate VRAM) — pushing official **KernelBench L1+L2 (`n=200`, FP32 `1e-4`)** by **`+8.0 pp` 1-shot (`61.5% fast_0 / 42.5% fast_1`)** and **`+7.5 pp` 2-turn (`72.0% fast_0 / 52.5% fast_1`)**, surpassing **`Fable 5.1`** and **`Claude Opus 5.5`** on Level 2 Triton kernel fusion (`62.0%` 1-shot / `72.0%` 2-turn)!
 
